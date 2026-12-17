@@ -756,7 +756,7 @@ static CATEGORIES: &[Category] = &[
                     max: 5000,
                     step: 100,
                     divisor: 1,
-                    suffix: " ms",
+                    suffix: "ms",
                     get: |c| i32::from(c.voice.listen_pause_ms),
                     set: |c, v| c.voice.listen_pause_ms = u16::try_from(v).unwrap_or(1500),
                 },
