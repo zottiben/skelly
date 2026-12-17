@@ -194,6 +194,61 @@ fn listening_offers_stop_and_mute_first_and_says_why_it_is_paused() {
 }
 
 #[test]
+fn hold_to_talk_names_its_key_and_where_it_works() {
+    let config = skelly_config::Voice {
+        listen: true,
+        listen_hold: "ctrl+alt+v".into(),
+        ..Default::default()
+    };
+    let status = |availability, reach, config: &skelly_config::Voice| {
+        Controls::new(
+            availability,
+            Activity::Listening(Hearing::Hold(reach)),
+            config,
+            false,
+        )
+        .status
+    };
+    assert_eq!(
+        status(Ok(false), Reach::Global, &config),
+        "Listening · hold ctrl+alt+v to talk to Pi"
+    );
+    assert_eq!(
+        status(Ok(false), Reach::Window, &config),
+        "Listening · hold ctrl+alt+v in Skelly to talk to Pi"
+    );
+    assert_eq!(
+        status(Ok(false), Reach::Taken, &config),
+        "Listening paused · ctrl+alt+v is in use by another app"
+    );
+    assert_eq!(
+        status(Ok(true), Reach::Global, &config),
+        "Listening paused · Pi busy"
+    );
+    for (delivery, verb) in [
+        (skelly_config::VoiceDelivery::Steer, "steer Pi"),
+        (skelly_config::VoiceDelivery::FollowUp, "queue for Pi"),
+    ] {
+        let busy = skelly_config::Voice {
+            busy_delivery: delivery,
+            ..config.clone()
+        };
+        assert_eq!(
+            status(Ok(true), Reach::Global, &busy),
+            format!("Listening · hold ctrl+alt+v to {verb}")
+        );
+    }
+    let held = Controls::new(
+        Ok(false),
+        Activity::Listening(Hearing::Hold(Reach::Global)),
+        &config,
+        false,
+    );
+    assert_eq!(held.buttons[0].action, Some(Action::StopListening));
+    assert!(held.buttons[0].active);
+}
+
+#[test]
 fn playback_while_listening_stops_listening_instead_of_ending_voice() {
     let config = skelly_config::Voice {
         listen: true,
@@ -378,11 +433,13 @@ const CAPTURE_FIXTURES: [(&str, Activity, bool); 8] = [
 ];
 
 /// Listening fixtures as (title, hearing, Pi busy).
-const LISTENING_FIXTURES: [(&str, Hearing, bool); 4] = [
+const LISTENING_FIXTURES: [(&str, Hearing, bool); 6] = [
     ("Listening", Hearing::Open, false),
     ("Hearing speech", Hearing::Speech, false),
     ("Listening while Pi is busy", Hearing::Open, true),
     ("Listening moved", Hearing::Moved, false),
+    ("Hold to talk", Hearing::Hold(Reach::Global), false),
+    ("Hold key in use", Hearing::Hold(Reach::Taken), false),
 ];
 
 /// Every captured footer as (title, activity, availability, config).
@@ -394,6 +451,7 @@ fn capture_fixtures() -> Vec<(
 )> {
     let listening = skelly_config::Voice {
         listen: true,
+        listen_hold: "ctrl+alt+v".into(),
         ..Default::default()
     };
     CAPTURE_FIXTURES
@@ -434,8 +492,9 @@ fn capture_voice_controls() {
         let mut measure = TextMeasure::new(1.0);
         let mut chrome = skelly_render::Chrome::default();
         let mut panes = Vec::new();
-        for (i, (title, activity, available, config)) in capture_fixtures().into_iter().enumerate()
-        {
+        let fixtures = capture_fixtures();
+        let height = u32::try_from(fixtures.len().div_ceil(2) * 210 + 10).unwrap();
+        for (i, (title, activity, available, config)) in fixtures.into_iter().enumerate() {
             let pane = PxRect {
                 x: if i % 2 == 0 { 10.0 } else { 560.0 },
                 y: 10.0 + f32::from(u16::try_from(i / 2).unwrap()) * 210.0,
@@ -493,9 +552,10 @@ fn capture_voice_controls() {
                 logo: None,
             });
         }
-        let rgba = skelly_render::capture_panes_rgba(&appearance, 1100, 1270, 1.0, &panes, &chrome);
+        let rgba =
+            skelly_render::capture_panes_rgba(&appearance, 1100, height, 1.0, &panes, &chrome);
         let file = std::fs::File::create(format!("/tmp/skelly-voice-controls-{name}.png")).unwrap();
-        let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), 1100, 1270);
+        let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), 1100, height);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
         encoder

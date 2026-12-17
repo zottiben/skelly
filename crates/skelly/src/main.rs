@@ -25,6 +25,7 @@ mod emptystate;
 mod fade;
 mod gitdock;
 mod glide;
+mod hold;
 mod listen;
 mod mcp;
 #[cfg(target_os = "macos")]
@@ -156,8 +157,9 @@ const MAX_FONT_SIZE: u16 = 32;
 const DEFAULT_FONT_SIZE: u16 = 14;
 
 /// A user event that wakes the UI loop: a shell produced output (needs a repaint), the git
-/// poll thread posted a fresh working-tree status (drained, repaints only if it changed), or the
-/// rewind worker finished a request worth telling the user about.
+/// poll thread posted a fresh working-tree status (drained, repaints only if it changed), the
+/// rewind worker finished a request worth telling the user about, or the system-wide
+/// hold-to-talk key went down or up.
 #[derive(Debug, Clone, Copy)]
 enum Wakeup {
     Shell,
@@ -166,6 +168,7 @@ enum Wakeup {
     Voice,
     Rewind,
     Agents,
+    HoldKey { id: u32, pressed: bool },
 }
 
 fn main() -> anyhow::Result<()> {
@@ -2891,7 +2894,8 @@ impl App {
             | "voice.whisper_program"
             | "voice.model_path"
             | "voice.language"
-            | "voice.max_recording_seconds" => self.restart_listening(),
+            | "voice.max_recording_seconds"
+            | "voice.listen_hold" => self.restart_listening(),
             _ => {}
         }
         self.persist_config();
@@ -6330,7 +6334,7 @@ impl App {
     /// Handle a key press: the palette (when open), platform combos (quit/copy/paste/
     /// palette), pane chords, scrollback keys, then terminal input to the focused pane.
     fn on_key(&mut self, event_loop: &ActiveEventLoop, key_event: &KeyEvent) {
-        if key_event.state != ElementState::Pressed {
+        if self.hold_key_input(key_event) || key_event.state != ElementState::Pressed {
             return;
         }
         // A key during either overlay's fade-out settles it shut, then routes as if it were
@@ -7746,6 +7750,11 @@ impl ApplicationHandler<Wakeup> for App {
         // Publish the initial panes' pids and start the off-thread cwd poll (status line + titles).
         self.refresh_poll_pids();
         self.start_cwd_poll();
+        // Wayland gives no app a system-wide key, so the hold-to-talk key works in the window.
+        #[cfg(target_os = "linux")]
+        if winit::platform::wayland::ActiveEventLoopExtWayland::is_wayland(event_loop) {
+            self.listen.key.window_only();
+        }
         // Hands-free listening resumes at launch and makes this the listening window.
         self.sync_listening();
         tracing::info!(
@@ -7768,6 +7777,7 @@ impl ApplicationHandler<Wakeup> for App {
             Wakeup::CwdPoll => self.drain_cwd_poll(),
             Wakeup::Rewind => self.drain_rewind(),
             Wakeup::Agents => self.drain_agents(),
+            Wakeup::HoldKey { id, pressed } => self.hold_key_event(id, pressed),
         }
     }
 
@@ -7799,6 +7809,7 @@ impl ApplicationHandler<Wakeup> for App {
             // Push-to-talk ends with focus; spoken replies and hands-free listening go on.
             WindowEvent::Focused(false) => {
                 self.cancel_dictation("Capture cancelled: window lost focus");
+                self.hold_key_blurred();
             }
             WindowEvent::Focused(true) => self.claim_listening(),
             WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),

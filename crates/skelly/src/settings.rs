@@ -761,6 +761,15 @@ static CATEGORIES: &[Category] = &[
                     set: |c, v| c.voice.listen_pause_ms = u16::try_from(v).unwrap_or(1500),
                 },
             },
+            Control {
+                label: "Hold-to-talk key (optional)",
+                section: "Listening",
+                key: "voice.listen_hold",
+                kind: Kind::Text {
+                    get: |c| &c.voice.listen_hold,
+                    set: |c, v| c.voice.listen_hold = v,
+                },
+            },
         ],
     },
     Category {
@@ -3408,6 +3417,7 @@ mod tests {
                         "voice.language" => "fr",
                         "voice.dictation_shortcut" => "alt+d",
                         "voice.turn_shortcut" => "alt+v",
+                        "voice.listen_hold" => "ctrl+alt+v",
                         _ => "/tmp/local-voice-fixture",
                     };
                     set(&mut config, value.into());

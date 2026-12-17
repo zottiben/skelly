@@ -2,6 +2,8 @@
 //! turns for the viewed pane's Pi, also while Skelly is in the background. Hearing is closed,
 //! and the input discarded, whenever speech could not reach that Pi or could catch Skelly's own
 //! voice. One Skelly process listens at a time: the one focused, or started, most recently.
+//! With `voice.listen_hold` set, speech is heard only while that key is held, and the key is
+//! taken system-wide only while this process listens.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -11,6 +13,7 @@ use skelly_voice::conversation::Conversation;
 use skelly_voice::dictation::Error;
 use skelly_voice::listen::{Event, Listener, Options};
 
+use crate::hold::Reach;
 use crate::voicebar::Hearing;
 use crate::{App, ToastKind, Wakeup};
 
@@ -36,6 +39,8 @@ pub(crate) struct Listen {
     check_owner_at: Option<Instant>,
     /// Why the previous binding ended, for speech that was heard for it.
     unbound: String,
+    /// The hold-to-talk key.
+    pub(crate) key: crate::hold::Key,
 }
 
 /// Why listening is off although `voice.listen` is on.
@@ -51,23 +56,28 @@ struct Running {
     listener: Listener,
     started: Instant,
     ready: bool,
+    /// Started with `voice.listen_hold`: heard only while the key is held.
+    hold: bool,
     binding: Binding<Target>,
     _activity: activity::Activity,
 }
 
 impl Listen {
-    /// Whether speech for the viewed Pi is being heard or transcribed, so a reply must wait.
+    /// Whether speech for the viewed Pi is held, heard or transcribed, so a reply must wait.
     pub(crate) fn in_flight(&self) -> bool {
-        self.running.as_ref().is_some_and(|r| r.binding.in_flight())
+        self.running
+            .as_ref()
+            .is_some_and(|r| self.key.held() || r.binding.in_flight())
     }
 
     pub(crate) fn is_running(&self) -> bool {
         self.running.is_some()
     }
 
-    /// Local playback ended; keep hearing closed until its sound has died away.
+    /// Local playback ended; keep hearing closed until its sound has died away, unless the
+    /// hold key is down and the user talks over it.
     pub(crate) fn played(&mut self) {
-        if self.running.is_some() {
+        if self.running.is_some() && !self.key.held() {
             self.quiet_until = Some(Instant::now() + PLAYBACK_TAIL);
         }
     }
@@ -79,6 +89,9 @@ impl Listen {
             (_, Some(Halt::Failed)) => Hearing::Failed,
             (Some(r), None) if r.ready && r.binding.hearing => Hearing::Speech,
             (Some(r), None) if r.ready && r.binding.transcribing > 0 => Hearing::Transcribing,
+            (Some(r), None) if r.ready && r.hold => {
+                Hearing::Hold(self.key.reach().unwrap_or(Reach::Global))
+            }
             (Some(r), None) if r.ready => Hearing::Open,
             _ => Hearing::Opening,
         }
@@ -90,6 +103,7 @@ impl Listen {
             self.quiet_until,
             self.retry_at,
             self.running.as_ref().and(self.check_owner_at),
+            self.key.deadline(),
         ]
         .into_iter()
         .flatten()
@@ -288,6 +302,7 @@ impl App {
 
     fn start_listener(&mut self) {
         let voice = &self.config.voice;
+        let hold = !voice.listen_hold.is_empty();
         let proxy = self.proxy.clone();
         let started = Listener::start(
             skelly_voice::audio::Microphone,
@@ -299,7 +314,7 @@ impl App {
             Options {
                 pause: Duration::from_millis(u64::from(voice.listen_pause_ms)),
                 max_utterance: Duration::from_secs(u64::from(voice.max_recording_seconds)),
-                hold: false,
+                hold,
             },
             move || {
                 let _ = proxy.send_event(Wakeup::Voice);
@@ -307,13 +322,15 @@ impl App {
         );
         match started {
             Ok(listener) => {
-                tracing::info!("hands-free listening started");
+                tracing::info!(hold, "hands-free listening started");
+                listener.hold(self.listen.key.held());
                 owner::claim();
                 self.listen.check_owner_at = Some(Instant::now() + OWNER_CHECK);
                 self.listen.running = Some(Running {
                     listener,
                     started: Instant::now(),
                     ready: false,
+                    hold,
                     binding: Binding::default(),
                     _activity: activity::Activity::begin(),
                 });
@@ -383,6 +400,10 @@ impl App {
     fn send_heard(&mut self, target: &Target, text: String) {
         let text_len = text.chars().count();
         self.voice_transcript = Some(text.clone());
+        if !self.owns_listening() {
+            tracing::info!(chars = text_len, "heard speech not sent: listening moved");
+            return;
+        }
         let result = match self.listen_gate(self.voice_snapshot()) {
             Ok(current) if current == *target => self
                 .send_voice_action(
@@ -440,16 +461,92 @@ impl App {
             sync = true;
         }
         if self.listen.running.is_some() && self.listen.check_owner_at.is_some_and(|t| now >= t) {
-            if owner::owned() {
-                self.listen.check_owner_at = Some(now + OWNER_CHECK);
-            } else {
-                self.halt_listening(Halt::Moved, None);
-            }
+            self.owns_listening();
         }
         if sync {
             self.sync_listening();
             self.request_redraw();
         }
+        self.sync_hold_key(now);
+    }
+
+    /// Whether this process still listens. Another Skelly window may have taken over since the
+    /// last owner check; then this one stops before acting and frees the hold-to-talk key.
+    fn owns_listening(&mut self) -> bool {
+        if owner::owned() {
+            self.listen.check_owner_at = Some(Instant::now() + OWNER_CHECK);
+            return true;
+        }
+        self.halt_listening(Halt::Moved, None);
+        self.sync_hold_key(Instant::now());
+        false
+    }
+
+    /// Take the hold-to-talk key while this process listens with one, and release it otherwise.
+    fn sync_hold_key(&mut self, now: Instant) {
+        let reach = self.listen.key.reach();
+        let chord = self
+            .listen
+            .running
+            .as_ref()
+            .filter(|r| r.hold)
+            .map(|_| self.config.voice.listen_hold.as_str());
+        if self.listen.key.set_chord(chord) {
+            self.hold_changed();
+        }
+        self.listen.key.take(&self.proxy, now);
+        if self.listen.key.reach() != reach {
+            self.request_redraw();
+        }
+    }
+
+    /// The hold-to-talk key went down or up anywhere. A press reaches a window that has lost
+    /// listening but not yet seen it, so it checks first.
+    pub(crate) fn hold_key_event(&mut self, id: u32, pressed: bool) {
+        if pressed && self.listen.running.is_some() && !self.owns_listening() {
+            return;
+        }
+        if self.listen.key.global_event(id, pressed) {
+            self.hold_changed();
+        }
+    }
+
+    /// A key in this window; returns whether it was the hold-to-talk key, which must not reach
+    /// the terminal. Used only where the key cannot be taken system-wide.
+    pub(crate) fn hold_key_input(&mut self, event: &winit::event::KeyEvent) -> bool {
+        let key = &mut self.listen.key;
+        let Some(changed) = key.window_key(event.physical_key, event.state, self.modifiers) else {
+            return false;
+        };
+        if changed {
+            self.hold_changed();
+        }
+        true
+    }
+
+    /// This window lost focus, so a hold-to-talk key held in it is released.
+    pub(crate) fn hold_key_blurred(&mut self) {
+        if self.listen.key.window_blurred() {
+            self.hold_changed();
+        }
+    }
+
+    /// Pressing talks over a spoken reply, which stops (Pi continues); releasing ends the
+    /// utterance and lets a reply that waited for it play.
+    fn hold_changed(&mut self) {
+        let held = self.listen.key.held();
+        tracing::debug!(held, "hold-to-talk key");
+        if let Some(running) = &self.listen.running {
+            running.listener.hold(held);
+        }
+        if held {
+            if self.playback.is_some() {
+                self.stop_playback();
+            }
+        } else {
+            self.drain_speech();
+        }
+        self.request_redraw();
     }
 
     /// This window was focused: listen here if `voice.listen` is on, even if another window was.

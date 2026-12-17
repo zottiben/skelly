@@ -2,6 +2,7 @@
 
 use skelly_render::{ChromeQuad, FontRole, ProseLabel, PxRect, TextMeasure, Theme};
 
+use crate::hold::Reach;
 use crate::voice::Phase;
 
 pub(crate) const HEIGHT: f32 = 32.0;
@@ -45,6 +46,8 @@ pub(crate) enum Hearing {
     Opening,
     /// Waiting for speech.
     Open,
+    /// Waiting for the hold-to-talk key, which reaches Skelly this way.
+    Hold(Reach),
     /// Speech is being heard.
     Speech,
     /// Speech is being transcribed locally.
@@ -321,7 +324,11 @@ fn listen_button(hearing: Hearing) -> Button {
             Action::Listen,
             "Reopen the microphone for hands-free listening",
         ),
-        Hearing::Opening | Hearing::Open | Hearing::Speech | Hearing::Transcribing => {
+        Hearing::Opening
+        | Hearing::Open
+        | Hearing::Hold(_)
+        | Hearing::Speech
+        | Hearing::Transcribing => {
             let mut stop = Button::new(
                 "Stop listening",
                 Action::StopListening,
@@ -350,6 +357,24 @@ fn listening_status(
         }
         (Hearing::Speech, _) => "Listening · hearing you".into(),
         (Hearing::Transcribing, _) => "Listening · transcribing locally".into(),
+        (Hearing::Hold(Reach::Taken), _) => format!(
+            "Listening paused · {} is in use by another app",
+            config.listen_hold
+        ),
+        (Hearing::Hold(reach), Ok(busy)) => format!(
+            "Listening · hold {}{} to {}",
+            config.listen_hold,
+            if reach == Reach::Window {
+                " in Skelly"
+            } else {
+                ""
+            },
+            match config.busy_delivery {
+                _ if !*busy => "talk to Pi",
+                VoiceDelivery::Steer => "steer Pi",
+                _ => "queue for Pi",
+            }
+        ),
         (_, Ok(true)) if config.busy_delivery == VoiceDelivery::Steer => {
             "Listening · Pi busy, speech steers".into()
         }
