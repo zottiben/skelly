@@ -316,11 +316,41 @@ viewed pane changes before its transcript is ready, the text is sent nowhere, an
 sent. Esc stops a reply that is playing and otherwise reaches Pi as usual.
 
 One Skelly window listens at a time: the one started, focused or turned on most recently.
-Another window's footer shows **Listen here**. The microphone stays in use while Skelly
+Another window's footer shows **Listen here**, and a window that has just lost listening
+sends nothing it hears. The microphone stays in use while Skelly
 is in the background, so the OS microphone indicator stays on; on macOS, App Nap is held
 off while listening. A lost microphone reopens up to three times; after that, the footer
 offers **Retry listening**. There is no echo cancellation: other audio on your speakers
 can be heard as speech, so headphones work best.
+
+#### Hold to talk
+
+Set a hold-to-talk key when background noise or other people's speech should not reach
+Pi. Speech is then heard only while you hold the key, from the press until 300 ms after
+you let go, and a pause does not end it. Set it in Settings → Voice → Listening →
+**Hold-to-talk key (optional)**, or:
+
+```toml
+[voice]
+listen = true
+listen_hold = "ctrl+alt+v"    # empty (the default) listens without a key
+```
+
+The footer shows **Listening · hold ctrl+alt+v to talk to Pi**. Replies wait while you
+hold the key, and pressing it stops a reply that is playing; Pi continues.
+
+- The key must include ctrl or cmd and differ from the Dictate and Voice shortcuts.
+  macOS 15 and later refuse system-wide keys with only Option or Option+Shift.
+- While a Skelly window listens, it takes the key system-wide: it works from any app,
+  and no other app or terminal receives it. Skelly gives the key back when listening
+  stops or moves to another Skelly window.
+- If another app holds the key, the footer shows **Listening paused · ctrl+alt+v is in
+  use by another app**, and Skelly takes the key when it is free.
+- No app can take a system-wide key on Wayland, so hold the key while a Skelly window is
+  focused; the footer says **hold ctrl+alt+v in Skelly**. On X11 and macOS it works from
+  any app.
+- Each press is at most one utterance, up to `max_recording_seconds`; press again to say
+  more. If the release is missed, the utterance still ends at that limit.
 
 ### Verification boundary
 
@@ -359,6 +389,9 @@ On **each** OS, using the packaged app rather than only `cargo run`:
   and a busy Pi under Refuse pause hearing; that changing panes mid-utterance sends
   nothing; that a second Skelly takes listening and focusing the first takes it back;
   and that removing the input device reopens it or stops listening cleanly.
+- Set a hold-to-talk key. Check that speech is heard only while the key is held, from
+  Skelly and from another app; that switching Skelly windows moves the key; and that
+  other apps receive the key again once listening stops.
 - Check overlay/Esc behavior, both themes and that copy/paste still works.
 
 macOS bundles contain the microphone usage string and audio-input entitlement.

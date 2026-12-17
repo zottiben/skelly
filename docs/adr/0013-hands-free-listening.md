@@ -3,8 +3,9 @@
 - Status: Accepted
 - Date: 2026-12-17
 - Deciders: maintainer (always on until turned off, works in the background, speech goes
-  only to the viewed pane, speaking becomes the normal way to talk to agents);
-  implementation agent (voice activity detection, gating, process ownership)
+  only to the viewed pane, speaking becomes the normal way to talk to agents; an optional
+  hold-to-talk key); implementation agent (voice activity detection, gating, process
+  ownership, the hold key's mechanism)
 - Related: ADR-0009 (local voice and the Pi bridge), amended in part; design/README.md
   decision 2026-12-17 (hands-free listening); ai-planner
   `hands-free-voice-listening-in-the-background`
@@ -30,6 +31,18 @@ focused pane), also while Skelly is in the background.**
   transcripts (such as `[BLANK_AUDIO]`) are dropped. Each transcript is a literal Pi
   prompt with the configured `busy_delivery`. There is no wake word. Push-to-talk is
   unchanged.
+- **Hold to talk (optional).** With `listen_hold` set to a chord (empty by default), the
+  same open microphone, gating, epochs and ownership apply, but an utterance runs only
+  from a press until 300 ms after the release; no pause ends it, and a hold with no voiced
+  frames is dropped. Each press is at most one utterance: reaching
+  `max_recording_seconds` or a new epoch ends it, so a missed release cannot turn into
+  open listening. The chord must include ctrl or cmd and differ from the push-to-talk
+  shortcuts. While a process listens, it takes the chord system-wide with `global-hotkey`
+  (an exclusive Carbon hot key on macOS, a key grab on X11), and it gives it back when
+  listening stops or moves. On Wayland, which offers no system-wide keys, the chord works
+  while a Skelly window is focused and never reaches the terminal. A chord that another
+  app holds is reported in the footer and tried again every second. Pressing stops a
+  playing reply, and a reply waits while the key is held.
 - **Capture never waits.** Transcription runs on its own thread behind a queue of two;
   speech that arrives while the queue is full is dropped and reported, not queued.
 - **Hearing is half-duplex and gated.** The input stays open, but samples are discarded
@@ -46,8 +59,10 @@ focused pane), also while Skelly is in the background.**
 - **One listening process.** The Skelly process started, focused or turned on most
   recently writes its PID to `listening.pid` in its state directory
   (`$XDG_STATE_HOME/skelly`, else `~/.local/state/skelly`), through a temporary file and
-  a rename. A listening process checks it every second; one that lost it closes its
-  microphone and offers **Listen here**.
+  a rename. A listening process checks it every second, and again before it sends speech
+  or acts on a hold press; one that lost it closes its microphone, gives back the hold
+  key and offers **Listen here**. The new owner tries the hold key every 100 ms for
+  1.5 s before it reports the key as held by another app.
 - **Faults.** A lost or changed microphone reopens after 2, 4 and 6 seconds. A fourth
   fault in a row, a setup failure (missing executable or model) or a worker failure stops
   listening with **Retry listening**. A failed transcription is reported, and listening
@@ -67,6 +82,11 @@ indicator stays on while listening, also when hearing is closed.
 A listening process wakes once a second for the ownership check. A process that loses
 ownership does not take it back by itself when the owner exits; focusing it does.
 
+Hold to talk trades hands-free use for control over what is heard. While listening, its
+chord is taken from every app, so there is no default chord. On Wayland it works only
+while Skelly is focused. A press in the moment a window loses listening to another one
+is dropped, not sent, and the user presses again.
+
 ADR-0009 otherwise stands: on-device speech with no cloud fallback, the opt-in bridge,
 no modal approvals over voice, audio interruption separate from agent cancellation,
 no replayed delivery and direct local Pi only.
@@ -84,3 +104,10 @@ no replayed delivery and direct local Pi only.
   input; half-duplex gating is simpler and testable.
 - **A file lock for ownership:** a lock lets the first process win; the user expects the
   window they use now to listen, so the latest claim wins.
+- **A keyboard event tap to watch the hold key without taking it:** needs the
+  Accessibility or Input Monitoring permission and sees every key press. Carbon hot keys
+  and X11 key grabs need no permission.
+- **A chord without ctrl or cmd, such as Option+Space or a function key:** macOS 15 and
+  later refuse Option-only system-wide keys, and not every keyboard has function keys.
+- **The Wayland GlobalShortcuts portal:** `global-hotkey` does not use it, and not every
+  compositor implements it. Deferred; Wayland keeps the focused-window key.

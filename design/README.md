@@ -83,6 +83,19 @@ Deferred stack/foundation choices (from init; keep TBD until crates are picked):
 Record settled decisions here, newest first: `YYYY-MM-DD - <decision> (was: <the
 open question>)`.
 
+- 2026-12-17 - **Hold to talk while listening.** User request: background noise or other
+  people's speech must not interrupt a session. New 1:1 `[voice]` key in Settings → Voice →
+  Listening: `listen_hold = ""` (**Hold-to-talk key (optional)**), empty by default; a chord
+  with ctrl or cmd, distinct from the Dictate and Voice shortcuts. When set, hands-free
+  listening hears speech only while the chord is held, from the press until 300 ms after the
+  release, and each press is at most one utterance (capped at `max_recording_seconds`). The
+  listening Skelly takes the chord system-wide (macOS, X11) and gives it back when listening
+  stops or moves; on Wayland it works while a Skelly window is focused. Pressing stops a
+  playing reply (Pi continues), and a reply waits while the key is held. Footer states:
+  "Listening · hold <chord> to talk to Pi" ("to steer Pi" / "to queue for Pi" while Pi is
+  busy, "hold <chord> in Skelly" on Wayland) and "Listening paused · <chord> is in use by
+  another app". See ADR-0013.
+
 - 2026-12-17 - **Hands-free listening.** User request: voice stays on until turned off,
   works while Skelly is in the background, and speech goes only to the viewed pane, so
   speaking becomes the normal way to talk to agents. New 1:1 `[voice]` keys in Settings →
