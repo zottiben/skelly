@@ -299,6 +299,7 @@ impl App {
             Options {
                 pause: Duration::from_millis(u64::from(voice.listen_pause_ms)),
                 max_utterance: Duration::from_secs(u64::from(voice.max_recording_seconds)),
+                hold: false,
             },
             move || {
                 let _ = proxy.send_event(Wakeup::Voice);

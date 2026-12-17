@@ -109,6 +109,10 @@ pub struct Voice {
     pub listen: bool,
     /// Silence that ends a hands-free utterance, in milliseconds (500..=5000).
     pub listen_pause_ms: u16,
+    /// Hold to talk while listening: speech is heard only while this chord is held, and the
+    /// release sends it. It is taken system-wide while Skelly listens, so it needs Ctrl or
+    /// Cmd. Empty hears all speech.
+    pub listen_hold: String,
 }
 
 /// Busy-agent policy for spoken turns. Ordinary dictation never submits.
@@ -140,6 +144,7 @@ impl Default for Voice {
             busy_delivery: VoiceDelivery::Idle,
             listen: false,
             listen_pause_ms: 1500,
+            listen_hold: String::new(),
         }
     }
 }
@@ -607,6 +612,20 @@ impl Config {
         if !(500..=5000).contains(&self.voice.listen_pause_ms) {
             return invalid("voice.listen_pause_ms must be 500..=5000".into());
         }
+        let hold = &self.voice.listen_hold;
+        if !hold.is_empty()
+            && (!valid_voice_shortcut(hold)
+                || voice_chord(hold).is_some_and(|(mods, _)| mods & 0b1001 == 0)
+                || [&self.voice.dictation_shortcut, &self.voice.turn_shortcut]
+                    .iter()
+                    .any(|other| voice_chord(other) == voice_chord(hold)))
+        {
+            return invalid(
+                "voice.listen_hold must be a letter chord with ctrl or cmd, distinct from the \
+                 other voice shortcuts (not copy/paste), or empty"
+                    .into(),
+            );
+        }
         Ok(())
     }
 }
@@ -794,6 +813,33 @@ mod tests {
             Config::from_toml_str(&text).expect("reparse").shell.program,
             "zsh"
         );
+    }
+
+    #[test]
+    fn hold_to_talk_is_opt_in_and_needs_ctrl_or_cmd() {
+        assert!(Voice::default().listen_hold.is_empty());
+        let config = Config::from_toml_str("[voice]\nlisten_hold = \"ctrl+alt+v\"\n").unwrap();
+        assert_eq!(config.voice.listen_hold, "ctrl+alt+v");
+        for hold in ["cmd+shift+h", "CTRL+t"] {
+            let mut config = Config::default();
+            config.voice.listen_hold = hold.into();
+            assert!(config.validate().is_ok(), "{hold}");
+        }
+        // Option-only chords cannot be taken system-wide on macOS 15 and later; the others
+        // are copy/paste, a duplicate of a voice shortcut, or not a chord at all.
+        for hold in [
+            "alt+v",
+            "alt+shift+v",
+            "ctrl+shift+v",
+            "ctrl+shift+d",
+            "CTRL+ALT+SHIFT+V",
+            "ctrl+space",
+            "v",
+        ] {
+            let mut config = Config::default();
+            config.voice.listen_hold = hold.into();
+            assert!(config.validate().is_err(), "{hold}");
+        }
     }
 
     #[test]

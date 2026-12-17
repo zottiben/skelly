@@ -10,6 +10,7 @@ use skelly_voice::listen::{Event, Input, Listener, Options, Source};
 const OPTIONS: Options = Options {
     pause: Duration::from_millis(800),
     max_utterance: Duration::from_secs(30),
+    hold: false,
 };
 
 /// Silence until `fail_after` reads, then a device fault.
@@ -129,6 +130,30 @@ fn silence_is_heard_but_never_transcribed() {
     assert!(opened.load(Ordering::Acquire));
     std::thread::sleep(Duration::from_millis(300));
     assert!(listener.poll().is_none());
+    listener.shutdown();
+    assert_eq!(invoked.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn hold_mode_hears_only_while_held() {
+    let (source, _) = source(None, false);
+    let (engine, invoked) = engine(true);
+    let options = Options {
+        hold: true,
+        ..OPTIONS
+    };
+    let listener = Listener::start(source, engine, options, || {}).unwrap();
+    listener.hear(4);
+    assert!(matches!(event(&listener), Event::Listening));
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(
+        listener.poll().is_none(),
+        "nothing is heard before the press"
+    );
+    listener.hold(true);
+    assert!(matches!(event(&listener), Event::Heard(4)));
+    listener.hold(false);
+    assert!(matches!(event(&listener), Event::Ignored(4)));
     listener.shutdown();
     assert_eq!(invoked.load(Ordering::Acquire), 0);
 }

@@ -2,11 +2,12 @@
 //!
 //! Capture never waits for inference: a second thread transcribes utterances in order. The app
 //! opens hearing with a non-zero epoch bound to one target and closes it with zero; every event
-//! names the epoch its speech began in, so speech is never delivered to a later target.
+//! names the epoch its speech began in, so speech is never delivered to a later target. In hold
+//! mode, speech is heard only while the app holds hearing, and a release ends the utterance.
 
 use std::collections::VecDeque;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::Duration;
@@ -54,6 +55,9 @@ pub struct Options {
     pub pause: Duration,
     /// Longest utterance; longer speech is sent in parts.
     pub max_utterance: Duration,
+    /// Hear only while [`Listener::hold`] is set. An utterance then runs from the press to a
+    /// short tail after the release, and no pause ends it.
+    pub hold: bool,
 }
 
 /// Listener progress. Utterance events carry the epoch their speech began in.
@@ -83,6 +87,7 @@ pub enum Event {
 pub struct Listener {
     control: Control,
     epoch: Arc<AtomicU64>,
+    held: Arc<AtomicBool>,
     events: mpsc::Receiver<Event>,
     worker: Option<thread::JoinHandle<()>>,
 }
@@ -107,9 +112,11 @@ impl Listener {
         }
         let control = Control::default();
         let epoch = Arc::new(AtomicU64::new(0));
+        let held = Arc::new(AtomicBool::new(false));
         let (sender, events) = mpsc::channel();
         let worker_control = control.clone();
         let worker_epoch = Arc::clone(&epoch);
+        let worker_held = Arc::clone(&held);
         let worker = thread::Builder::new()
             .name("skelly-listen".into())
             .spawn(move || {
@@ -133,7 +140,7 @@ impl Listener {
                             &source,
                             Utterances::new(detector, options),
                             control,
-                            &worker_epoch,
+                            (&worker_epoch, &worker_held),
                             &audio,
                             &transcripts,
                             &notify,
@@ -159,6 +166,7 @@ impl Listener {
         Ok(Self {
             control,
             epoch,
+            held,
             events,
             worker: Some(worker),
         })
@@ -168,6 +176,12 @@ impl Listener {
     /// drops speech in progress.
     pub fn hear(&self, epoch: u64) {
         self.epoch.store(epoch, Ordering::Release);
+    }
+
+    /// In hold mode, hear only while `held`. A release ends the utterance in progress after a
+    /// short tail, so the last word is kept; pressing again within the tail continues it.
+    pub fn hold(&self, held: bool) {
+        self.held.store(held, Ordering::Release);
     }
 
     /// Stop listening and discard any utterance not yet delivered.
@@ -200,7 +214,7 @@ fn capture(
     source: &impl Source,
     mut utterances: Utterances<impl Vad>,
     control: &Control,
-    epoch: &AtomicU64,
+    (epoch, held): (&AtomicU64, &AtomicBool),
     audio: &mpsc::SyncSender<(u64, Audio)>,
     transcripts: &mpsc::Receiver<Event>,
     notify: &dyn Fn(Event),
@@ -219,7 +233,12 @@ fn capture(
         chunk.clear();
         input.read(&mut chunk)?;
         for &sample in &chunk {
-            match utterances.push(sample, epoch.load(Ordering::Acquire)) {
+            let step = utterances.push(
+                sample,
+                epoch.load(Ordering::Acquire),
+                held.load(Ordering::Acquire),
+            );
+            match step {
                 None => {}
                 Some(Step::Heard(epoch)) => notify(Event::Heard(epoch)),
                 Some(Step::Ignored(epoch)) => notify(Event::Ignored(epoch)),
@@ -292,7 +311,15 @@ enum Step {
 enum State {
     Silence,
     Pending(u32),
-    Voice { silence: u32, voiced: u32 },
+    Voice {
+        silence: u32,
+        voiced: u32,
+    },
+    /// Hold mode: held, or within the tail after a release (`tail` samples left).
+    Held {
+        voiced: u32,
+        tail: Option<usize>,
+    },
 }
 
 /// Streaming segmentation of native-rate samples, scored on 16 ms frames at 16 kHz.
@@ -302,6 +329,7 @@ struct Utterances<V> {
     rate: u32,
     pause_frames: u32,
     max_samples: usize,
+    tail_samples: usize,
     decimator: Decimator,
     frame: Vec<i16>,
     smoothed: f32,
@@ -322,6 +350,7 @@ impl<V: Vad> Utterances<V> {
             rate: VAD_RATE,
             pause_frames: u32::try_from(frames).unwrap_or(u32::MAX).max(1),
             max_samples: 0,
+            tail_samples: 0,
             decimator: Decimator::new(VAD_RATE),
             frame: Vec::with_capacity(FRAME),
             smoothed: 0.0,
@@ -339,16 +368,21 @@ impl<V: Vad> Utterances<V> {
         self.rate = rate;
         self.max_samples = samples_in(rate, self.options.max_utterance);
         self.preroll_samples = samples_in(rate, Duration::from_millis(PREROLL_MS.into()));
+        self.tail_samples = samples_in(rate, Duration::from_millis(TAIL_MS.into()));
         self.reset(self.epoch);
     }
 
-    /// Feed one native sample heard while `epoch` is open (zero discards it).
-    fn push(&mut self, sample: i16, epoch: u64) -> Option<Step> {
+    /// Feed one native sample heard while `epoch` is open (zero discards it). In hold mode it
+    /// is heard only while `held`.
+    fn push(&mut self, sample: i16, epoch: u64, held: bool) -> Option<Step> {
         if epoch != self.epoch {
             self.reset(epoch);
         }
         if epoch == 0 {
             return None;
+        }
+        if self.options.hold {
+            return self.push_held(sample, held);
         }
         if matches!(self.state, State::Voice { .. }) {
             self.samples.push(sample);
@@ -358,6 +392,64 @@ impl<V: Vad> Utterances<V> {
             }
             self.preroll.push_back(sample);
         }
+        let step = self.detect(sample).and_then(|score| self.score(score));
+        if step.is_none() && self.samples.len() >= self.max_samples {
+            return Some(self.end());
+        }
+        step
+    }
+
+    /// One utterance from the press to a short tail after the release; voiced frames only
+    /// decide whether it held speech.
+    fn push_held(&mut self, sample: i16, held: bool) -> Option<Step> {
+        let pressed = match &mut self.state {
+            State::Held { tail, .. } => {
+                if held {
+                    *tail = None;
+                } else if tail.is_none() {
+                    *tail = Some(self.tail_samples);
+                }
+                false
+            }
+            _ if held => {
+                self.restart_detector();
+                self.samples.clear();
+                self.voiced_len = 0;
+                self.state = State::Held {
+                    voiced: 0,
+                    tail: None,
+                };
+                true
+            }
+            _ => return None,
+        };
+        self.samples.push(sample);
+        if let Some(score) = self.detect(sample) {
+            self.smoothed = SMOOTHING * self.smoothed + (1.0 - SMOOTHING) * score;
+            if self.smoothed >= DECAY {
+                if let State::Held { voiced, .. } = &mut self.state {
+                    *voiced += 1;
+                }
+                self.voiced_len = self.samples.len();
+            }
+        }
+        if pressed {
+            return Some(Step::Heard(self.epoch));
+        }
+        if let State::Held {
+            tail: Some(left), ..
+        } = &mut self.state
+        {
+            *left = left.saturating_sub(1);
+            if *left == 0 {
+                return Some(self.end());
+            }
+        }
+        (self.samples.len() >= self.max_samples).then(|| self.end())
+    }
+
+    /// Feed the detector; the speech probability when a 16 kHz frame completes.
+    fn detect(&mut self, sample: i16) -> Option<f32> {
         let mut score = None;
         let (frame, vad) = (&mut self.frame, &mut self.vad);
         self.decimator.push(sample, |value| {
@@ -367,11 +459,7 @@ impl<V: Vad> Utterances<V> {
                 frame.clear();
             }
         });
-        let step = score.and_then(|score| self.score(score));
-        if step.is_none() && self.samples.len() >= self.max_samples {
-            return Some(self.end());
-        }
-        step
+        score
     }
 
     fn score(&mut self, score: f32) -> Option<Step> {
@@ -409,12 +497,13 @@ impl<V: Vad> Utterances<V> {
                     (*silence >= self.pause_frames).then(|| self.end())
                 }
             }
+            State::Held { .. } => None,
         }
     }
 
     fn end(&mut self) -> Step {
         let voiced = match self.state {
-            State::Voice { voiced, .. } => voiced,
+            State::Voice { voiced, .. } | State::Held { voiced, .. } => voiced,
             _ => 0,
         };
         self.state = State::Silence;
@@ -423,21 +512,24 @@ impl<V: Vad> Utterances<V> {
         if voiced < MIN_VOICED_FRAMES {
             return Step::Ignored(self.epoch);
         }
-        let tail = samples_in(self.rate, Duration::from_millis(TAIL_MS.into()));
-        samples.truncate(self.voiced_len.saturating_add(tail));
+        samples.truncate(self.voiced_len.saturating_add(self.tail_samples));
         Step::Ended(self.epoch, samples)
     }
 
     fn reset(&mut self, epoch: u64) {
         self.epoch = epoch;
-        self.vad.reset();
-        self.decimator = Decimator::new(self.rate);
-        self.frame.clear();
-        self.smoothed = 0.0;
+        self.restart_detector();
         self.state = State::Silence;
         self.preroll.clear();
         self.samples.clear();
         self.voiced_len = 0;
+    }
+
+    fn restart_detector(&mut self) {
+        self.vad.reset();
+        self.decimator = Decimator::new(self.rate);
+        self.frame.clear();
+        self.smoothed = 0.0;
     }
 }
 
@@ -524,11 +616,16 @@ mod tests {
     }
 
     fn utterances(pause_ms: u64) -> Utterances<Scripted> {
+        scripted(pause_ms, false)
+    }
+
+    fn scripted(pause_ms: u64, hold: bool) -> Utterances<Scripted> {
         let mut utterances = Utterances::new(
             Scripted(0.0),
             Options {
                 pause: Duration::from_millis(pause_ms),
                 max_utterance: Duration::from_secs(5),
+                hold,
             },
         );
         utterances.start(RATE);
@@ -536,12 +633,21 @@ mod tests {
     }
 
     fn frames(u: &mut Utterances<Scripted>, scores: &[(f32, u32)], epoch: u64) -> Vec<Step> {
+        held_frames(u, scores, epoch, false)
+    }
+
+    fn held_frames(
+        u: &mut Utterances<Scripted>,
+        scores: &[(f32, u32)],
+        epoch: u64,
+        held: bool,
+    ) -> Vec<Step> {
         let per_frame = samples_in(RATE, Duration::from_millis(FRAME_MS.into()));
         let mut steps = Vec::new();
         for &(score, count) in scores {
             u.vad.0 = score;
             for _ in 0..count * u32::try_from(per_frame).unwrap() {
-                steps.extend(u.push(1, epoch));
+                steps.extend(u.push(1, epoch, held));
             }
         }
         steps
@@ -619,6 +725,78 @@ mod tests {
     }
 
     #[test]
+    fn a_hold_is_one_utterance_from_press_to_release() {
+        let mut u = scripted(400, true);
+        assert!(
+            held_frames(&mut u, &[(0.9, 30)], 1, false).is_empty(),
+            "speech is not heard before the press"
+        );
+        let held = held_frames(&mut u, &[(0.9, 40), (0.0, 40), (0.9, 40)], 1, true);
+        assert_eq!(
+            held,
+            vec![Step::Heard(1)],
+            "a long pause does not end a hold"
+        );
+        let released = held_frames(&mut u, &[(0.0, 40)], 1, false);
+        let lengths = ended(&released);
+        assert_eq!(lengths.len(), 1, "{released:?}");
+        let ms = lengths[0] * 1000 / RATE as usize;
+        // 1920 ms held, trimmed to the last voiced frame, then the 300 ms tail.
+        assert!((2150..=2250).contains(&ms), "{ms}");
+        assert!(held_frames(&mut u, &[(0.9, 30)], 1, false).is_empty());
+    }
+
+    #[test]
+    fn a_silent_hold_is_ignored() {
+        let mut u = scripted(400, true);
+        let mut steps = held_frames(&mut u, &[(0.0, 40)], 2, true);
+        steps.extend(held_frames(&mut u, &[(0.0, 30)], 2, false));
+        assert_eq!(steps, vec![Step::Heard(2), Step::Ignored(2)]);
+    }
+
+    #[test]
+    fn pressing_again_within_the_tail_continues_the_utterance() {
+        let mut u = scripted(400, true);
+        let mut steps = held_frames(&mut u, &[(0.9, 30)], 1, true);
+        steps.extend(held_frames(&mut u, &[(0.9, 5)], 1, false));
+        steps.extend(held_frames(&mut u, &[(0.9, 30)], 1, true));
+        steps.extend(held_frames(&mut u, &[(0.0, 30)], 1, false));
+        assert_eq!(steps.len(), 2, "{steps:?}");
+        assert_eq!(steps[0], Step::Heard(1));
+        assert!(matches!(steps[1], Step::Ended(1, _)));
+    }
+
+    #[test]
+    fn a_hold_longer_than_the_limit_is_sent_in_parts() {
+        let mut u = scripted(400, true);
+        let mut steps = held_frames(&mut u, &[(0.9, 700)], 1, true);
+        steps.extend(held_frames(&mut u, &[(0.0, 30)], 1, false));
+        let lengths = ended(&steps);
+        assert_eq!(lengths.len(), 3, "{steps:?}");
+        assert_eq!(lengths[0], samples_in(RATE, Duration::from_secs(5)));
+        let heard = steps.iter().filter(|s| matches!(s, Step::Heard(1))).count();
+        assert_eq!(heard, 3, "each part is its own utterance");
+    }
+
+    #[test]
+    fn a_new_epoch_drops_a_hold_in_progress() {
+        let mut u = scripted(400, true);
+        assert_eq!(
+            held_frames(&mut u, &[(0.9, 30)], 1, true),
+            vec![Step::Heard(1)]
+        );
+        let steps = held_frames(&mut u, &[(0.9, 30)], 2, true);
+        assert_eq!(
+            steps,
+            vec![Step::Heard(2)],
+            "the old speech ends without an event"
+        );
+        let steps = held_frames(&mut u, &[(0.0, 30)], 2, false);
+        assert!(matches!(steps.as_slice(), [Step::Ended(2, samples)]
+            if samples.len() < samples_in(RATE, Duration::from_millis(900))));
+    }
+
+    #[test]
     fn decimation_tracks_the_16_khz_frame_clock() {
         for rate in [8_000, 44_100, 48_000, 96_000] {
             let mut decimator = Decimator::new(rate);
@@ -640,6 +818,7 @@ mod tests {
             Options {
                 pause: Duration::from_millis(400),
                 max_utterance: Duration::from_secs(5),
+                hold: false,
             },
         );
         u.start(RATE);
@@ -653,7 +832,7 @@ mod tests {
             } else {
                 (8000.0 * (t * 440.0 * std::f64::consts::TAU).sin()) as i16
             };
-            steps.extend(u.push(sample, 1));
+            steps.extend(u.push(sample, 1, false));
         }
         assert!(ended(&steps).is_empty());
     }
@@ -753,12 +932,13 @@ mod tests {
         let options = Options {
             pause: Duration::from_millis(400),
             max_utterance: Duration::from_secs(5),
+            hold: false,
         };
         let ended = capture(
             &Script(audio),
             Utterances::new(Level, options),
             &Control::default(),
-            &AtomicU64::new(1),
+            (&AtomicU64::new(1), &AtomicBool::new(false)),
             &full,
             &transcripts,
             &|event| events.borrow_mut().push(event),
