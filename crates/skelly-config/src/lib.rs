@@ -104,6 +104,11 @@ pub struct Voice {
     pub speech_rate: u16,
     /// Explicit delivery policy, captured before each spoken turn.
     pub busy_delivery: VoiceDelivery,
+    /// Listen hands-free: speech becomes spoken turns for the viewed pane's Pi, also while
+    /// Skelly is in the background, until listening is turned off.
+    pub listen: bool,
+    /// Silence that ends a hands-free utterance, in milliseconds (500..=5000).
+    pub listen_pause_ms: u16,
 }
 
 /// Busy-agent policy for spoken turns. Ordinary dictation never submits.
@@ -133,6 +138,8 @@ impl Default for Voice {
             speech_voice: String::new(),
             speech_rate: 180,
             busy_delivery: VoiceDelivery::Idle,
+            listen: false,
+            listen_pause_ms: 1500,
         }
     }
 }
@@ -597,6 +604,9 @@ impl Config {
         if !(5..=120).contains(&self.voice.max_recording_seconds) {
             return invalid("voice.max_recording_seconds must be 5..=120".into());
         }
+        if !(500..=5000).contains(&self.voice.listen_pause_ms) {
+            return invalid("voice.listen_pause_ms must be 500..=5000".into());
+        }
         Ok(())
     }
 }
@@ -784,6 +794,24 @@ mod tests {
             Config::from_toml_str(&text).expect("reparse").shell.program,
             "zsh"
         );
+    }
+
+    #[test]
+    fn listening_is_opt_in_with_a_bounded_pause() {
+        let voice = Voice::default();
+        assert!(!voice.listen);
+        assert_eq!(voice.listen_pause_ms, 1500);
+        let mut config =
+            Config::from_toml_str("[voice]\nlisten = true\nlisten_pause_ms = 900\n").unwrap();
+        assert!(config.voice.listen);
+        assert_eq!(
+            Config::from_toml_str(&config.to_toml_string().unwrap()).unwrap(),
+            config
+        );
+        for pause in [499, 5001] {
+            config.voice.listen_pause_ms = pause;
+            assert!(config.validate().is_err());
+        }
     }
 
     #[test]

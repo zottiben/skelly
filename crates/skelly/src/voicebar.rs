@@ -24,15 +24,35 @@ pub(crate) enum Action {
     CopyTranscript,
     Settings,
     More,
+    Listen,
+    StopListening,
 }
 
 #[derive(Clone, Copy)]
 pub(crate) enum Activity {
     Idle,
     Armed,
+    Listening(Hearing),
     Speaking,
     Stopping,
     Capture { phase: Phase, spoken: bool },
+}
+
+/// Hands-free listening as the viewed pane sees it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Hearing {
+    /// The microphone is opening or reopening.
+    Opening,
+    /// Waiting for speech.
+    Open,
+    /// Speech is being heard.
+    Speech,
+    /// Speech is being transcribed locally.
+    Transcribing,
+    /// Another Skelly window listens instead.
+    Moved,
+    /// Listening stopped after a microphone or engine failure.
+    Failed,
 }
 
 pub(crate) struct Button {
@@ -80,29 +100,11 @@ impl Controls {
         config: &skelly_config::Voice,
         has_transcript: bool,
     ) -> Self {
-        let hint = |text: &str, shortcut: &str| {
-            if shortcut.is_empty() {
-                text.into()
-            } else {
-                format!("{text} · {shortcut}")
-            }
+        let (dictate, turn) = capture_buttons(config);
+        let listening = match activity {
+            Activity::Listening(hearing) => listening_status(hearing, &availability, config),
+            _ => String::new(),
         };
-        let dictate = Button::new(
-            "Dictate",
-            Action::Dictate,
-            hint(
-                "Record into Pi's draft; never sends",
-                &config.dictation_shortcut,
-            ),
-        );
-        let turn = Button::new(
-            "Voice",
-            Action::Turn,
-            hint(
-                "Record a spoken turn; stopping sends it to Pi",
-                &config.turn_shortcut,
-            ),
-        );
         let (dictate, turn, idle_status) = match availability {
             Ok(busy) => {
                 let turn = if busy && config.busy_delivery == skelly_config::VoiceDelivery::Idle {
@@ -122,9 +124,12 @@ impl Controls {
         let mut controls = match activity {
             Activity::Capture { phase, spoken } => Self::capture(phase, spoken),
             Activity::Speaking | Activity::Stopping => {
-                Self::playback(matches!(activity, Activity::Stopping))
+                Self::playback(matches!(activity, Activity::Stopping), config.listen)
             }
-
+            Activity::Listening(hearing) => Self {
+                status: listening,
+                buttons: vec![listen_button(hearing), mute(config), dictate, turn],
+            },
             Activity::Armed => {
                 let mut turn = turn;
                 turn.label = "Talk / send";
@@ -151,20 +156,17 @@ impl Controls {
                 Action::Conversation,
                 "Arm spoken replies without recording a turn",
             ));
+            controls.buttons.push(Button::new(
+                "Listen hands-free",
+                Action::Listen,
+                "Send what you say to the viewed Pi, also in the background",
+            ));
         }
         if matches!(
             activity,
             Activity::Armed | Activity::Speaking | Activity::Stopping
         ) {
-            controls.buttons.push(Button::new(
-                if config.spoken_replies {
-                    "Mute replies"
-                } else {
-                    "Unmute replies"
-                },
-                Action::Mute,
-                "Toggle local spoken replies; Pi continues",
-            ));
+            controls.buttons.push(mute(config));
         }
         if has_transcript {
             controls.buttons.push(Button::new(
@@ -238,7 +240,7 @@ impl Controls {
         }
     }
 
-    fn playback(stopping: bool) -> Self {
+    fn playback(stopping: bool, listening: bool) -> Self {
         let mut stop = Button::new(
             "Stop audio",
             Action::StopPlayback,
@@ -249,13 +251,110 @@ impl Controls {
             stop.label = "Stopping…";
             stop = stop.disabled("Waiting for local playback cleanup");
         }
+        let second = if listening {
+            Button::new(
+                "Stop listening",
+                Action::StopListening,
+                "Turn hands-free listening off; Pi continues",
+            )
+        } else {
+            Button::new("End voice", Action::End, "End local voice; Pi continues")
+        };
         Self {
             status: "Local speech".into(),
-            buttons: vec![
-                stop,
-                Button::new("End voice", Action::End, "End local voice; Pi continues"),
-            ],
+            buttons: vec![stop, second],
         }
+    }
+}
+
+/// Dictate and Voice, with their configured shortcuts in the hint.
+fn capture_buttons(config: &skelly_config::Voice) -> (Button, Button) {
+    let hint = |text: &str, shortcut: &str| {
+        if shortcut.is_empty() {
+            text.into()
+        } else {
+            format!("{text} · {shortcut}")
+        }
+    };
+    (
+        Button::new(
+            "Dictate",
+            Action::Dictate,
+            hint(
+                "Record into Pi's draft; never sends",
+                &config.dictation_shortcut,
+            ),
+        ),
+        Button::new(
+            "Voice",
+            Action::Turn,
+            hint(
+                "Record a spoken turn; stopping sends it to Pi",
+                &config.turn_shortcut,
+            ),
+        ),
+    )
+}
+
+fn mute(config: &skelly_config::Voice) -> Button {
+    Button::new(
+        if config.spoken_replies {
+            "Mute replies"
+        } else {
+            "Unmute replies"
+        },
+        Action::Mute,
+        "Toggle local spoken replies; Pi continues",
+    )
+}
+
+/// Stop listening, or take it back after it moved to another window or failed.
+fn listen_button(hearing: Hearing) -> Button {
+    match hearing {
+        Hearing::Moved => Button::new(
+            "Listen here",
+            Action::Listen,
+            "Move hands-free listening to this window",
+        ),
+        Hearing::Failed => Button::new(
+            "Retry listening",
+            Action::Listen,
+            "Reopen the microphone for hands-free listening",
+        ),
+        Hearing::Opening | Hearing::Open | Hearing::Speech | Hearing::Transcribing => {
+            let mut stop = Button::new(
+                "Stop listening",
+                Action::StopListening,
+                "Turn hands-free listening off; Pi continues",
+            );
+            stop.active = true;
+            stop
+        }
+    }
+}
+
+/// Paused reasons come from the viewed pane; speech only reaches a connected, idle-enough Pi.
+fn listening_status(
+    hearing: Hearing,
+    availability: &Result<bool, String>,
+    config: &skelly_config::Voice,
+) -> String {
+    use skelly_config::VoiceDelivery;
+    match (hearing, availability) {
+        (Hearing::Moved, _) => "Listening in another Skelly window".into(),
+        (Hearing::Failed, _) => "Listening stopped · microphone or engine error".into(),
+        (Hearing::Opening, _) => "Listening · opening microphone".into(),
+        (_, Err(reason)) => format!("Listening paused · {reason}"),
+        (_, Ok(true)) if config.busy_delivery == VoiceDelivery::Idle => {
+            "Listening paused · Pi busy".into()
+        }
+        (Hearing::Speech, _) => "Listening · hearing you".into(),
+        (Hearing::Transcribing, _) => "Listening · transcribing locally".into(),
+        (_, Ok(true)) if config.busy_delivery == VoiceDelivery::Steer => {
+            "Listening · Pi busy, speech steers".into()
+        }
+        (_, Ok(true)) => "Listening · Pi busy, speech queues".into(),
+        (_, Ok(false)) => "Listening · speak to Pi".into(),
     }
 }
 

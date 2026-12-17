@@ -142,6 +142,87 @@ fn playback_and_end_controls_are_local_and_wait_for_cleanup() {
 }
 
 #[test]
+fn listening_offers_stop_and_mute_first_and_says_why_it_is_paused() {
+    let config = skelly_config::Voice {
+        listen: true,
+        ..Default::default()
+    };
+    let listening = |availability, hearing| {
+        Controls::new(availability, Activity::Listening(hearing), &config, false)
+    };
+    let open = listening(Ok(false), Hearing::Open);
+    assert_eq!(open.buttons[0].action, Some(Action::StopListening));
+    assert!(open.buttons[0].active);
+    assert_eq!(open.buttons[1].action, Some(Action::Mute));
+    assert_eq!(open.status, "Listening · speak to Pi");
+    assert!(open
+        .buttons
+        .iter()
+        .all(|b| b.action != Some(Action::Conversation) && b.action != Some(Action::End)));
+    assert_eq!(
+        listening(Ok(false), Hearing::Speech).status,
+        "Listening · hearing you"
+    );
+    assert_eq!(
+        listening(Ok(true), Hearing::Open).status,
+        "Listening paused · Pi busy"
+    );
+    assert_eq!(
+        listening(
+            Err("No Pi bridge connected in this pane".into()),
+            Hearing::Open
+        )
+        .status,
+        "Listening paused · No Pi bridge connected in this pane"
+    );
+    let steer = skelly_config::Voice {
+        busy_delivery: skelly_config::VoiceDelivery::Steer,
+        ..config.clone()
+    };
+    assert_eq!(
+        Controls::new(Ok(true), Activity::Listening(Hearing::Open), &steer, false).status,
+        "Listening · Pi busy, speech steers"
+    );
+    for (hearing, label) in [
+        (Hearing::Moved, "Listen here"),
+        (Hearing::Failed, "Retry listening"),
+    ] {
+        let halted = listening(Ok(false), hearing);
+        assert_eq!(halted.buttons[0].action, Some(Action::Listen));
+        assert_eq!(halted.buttons[0].label, label);
+    }
+}
+
+#[test]
+fn playback_while_listening_stops_listening_instead_of_ending_voice() {
+    let config = skelly_config::Voice {
+        listen: true,
+        ..Default::default()
+    };
+    let speaking = Controls::new(Ok(false), Activity::Speaking, &config, false);
+    assert_eq!(speaking.buttons[1].action, Some(Action::StopListening));
+}
+
+#[test]
+fn idle_offers_hands_free_listening_only_with_a_connected_pi() {
+    let idle = controls(Activity::Idle);
+    assert!(idle
+        .buttons
+        .iter()
+        .any(|b| b.action == Some(Action::Listen)));
+    let unavailable = Controls::new(
+        Err("No Pi bridge connected in this pane".into()),
+        Activity::Idle,
+        &skelly_config::Voice::default(),
+        false,
+    );
+    assert!(unavailable
+        .buttons
+        .iter()
+        .all(|b| b.action != Some(Action::Listen)));
+}
+
+#[test]
 fn footer_reservation_is_independent_of_connection_and_status_visibility() {
     assert!(reserved_height(false, false, 2.0).abs() < f32::EPSILON);
     assert!((reserved_height(false, true, 2.0) - 48.0).abs() < f32::EPSILON);
@@ -296,6 +377,51 @@ const CAPTURE_FIXTURES: [(&str, Activity, bool); 8] = [
     ("Narrow split", Activity::Idle, false),
 ];
 
+/// Listening fixtures as (title, hearing, Pi busy).
+const LISTENING_FIXTURES: [(&str, Hearing, bool); 4] = [
+    ("Listening", Hearing::Open, false),
+    ("Hearing speech", Hearing::Speech, false),
+    ("Listening while Pi is busy", Hearing::Open, true),
+    ("Listening moved", Hearing::Moved, false),
+];
+
+/// Every captured footer as (title, activity, availability, config).
+fn capture_fixtures() -> Vec<(
+    &'static str,
+    Activity,
+    Result<bool, String>,
+    skelly_config::Voice,
+)> {
+    let listening = skelly_config::Voice {
+        listen: true,
+        ..Default::default()
+    };
+    CAPTURE_FIXTURES
+        .iter()
+        .map(|(title, activity, unavailable)| {
+            let available = if *unavailable {
+                Err("No Pi bridge connected in this pane".into())
+            } else {
+                Ok(false)
+            };
+            (
+                *title,
+                *activity,
+                available,
+                skelly_config::Voice::default(),
+            )
+        })
+        .chain(LISTENING_FIXTURES.iter().map(|(title, hearing, busy)| {
+            (
+                *title,
+                Activity::Listening(*hearing),
+                Ok(*busy),
+                listening.clone(),
+            )
+        }))
+        .collect()
+}
+
 #[test]
 #[ignore = "manual GPU capture: writes /tmp/skelly-voice-controls-<theme>.png"]
 fn capture_voice_controls() {
@@ -308,25 +434,16 @@ fn capture_voice_controls() {
         let mut measure = TextMeasure::new(1.0);
         let mut chrome = skelly_render::Chrome::default();
         let mut panes = Vec::new();
-        for (i, (title, activity, unavailable)) in CAPTURE_FIXTURES.iter().enumerate() {
+        for (i, (title, activity, available, config)) in capture_fixtures().into_iter().enumerate()
+        {
             let pane = PxRect {
                 x: if i % 2 == 0 { 10.0 } else { 560.0 },
                 y: 10.0 + f32::from(u16::try_from(i / 2).unwrap()) * 210.0,
                 w: if i == 7 { 120.0 } else { 530.0 },
                 h: 190.0,
             };
-            let available = if *unavailable {
-                Err("No Pi bridge connected in this pane".into())
-            } else {
-                Ok(false)
-            };
             let bar = Bar::layout(
-                Controls::new(
-                    available,
-                    *activity,
-                    &skelly_config::Voice::default(),
-                    false,
-                ),
+                Controls::new(available, activity, &config, false),
                 pane,
                 crate::statusline::HEIGHT,
                 1.0,
@@ -354,7 +471,7 @@ fn capture_voice_controls() {
             chrome.pane_overlay.labels.extend(l);
             chrome.pane_overlay.labels.push(ProseLabel {
                 text: if i == 7 {
-                    (*title).into()
+                    title.into()
                 } else {
                     format!("{title} · UI fixture")
                 },
@@ -376,9 +493,9 @@ fn capture_voice_controls() {
                 logo: None,
             });
         }
-        let rgba = skelly_render::capture_panes_rgba(&appearance, 1100, 850, 1.0, &panes, &chrome);
+        let rgba = skelly_render::capture_panes_rgba(&appearance, 1100, 1270, 1.0, &panes, &chrome);
         let file = std::fs::File::create(format!("/tmp/skelly-voice-controls-{name}.png")).unwrap();
-        let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), 1100, 850);
+        let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), 1100, 1270);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
         encoder

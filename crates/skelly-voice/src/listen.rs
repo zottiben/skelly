@@ -57,18 +57,24 @@ pub struct Options {
 }
 
 /// Listener progress. Utterance events carry the epoch their speech began in.
+///
+/// Within one epoch, each [`Event::Heard`] ends in exactly one of [`Event::Ignored`],
+/// [`Event::Dropped`] or [`Event::Transcribing`], and each `Transcribing` in exactly one
+/// [`Event::Transcribed`]. Changing the epoch discards speech in progress without an event.
 #[derive(Debug)]
 pub enum Event {
     /// The input is open; speech is heard while the app keeps an epoch open.
     Listening,
     /// Speech began.
     Heard(u64),
-    /// The speech was too short, was not speech, or produced no usable transcript.
+    /// The speech ended too short to be an utterance.
     Ignored(u64),
+    /// The speech ended while transcription was behind, so it was not kept.
+    Dropped(u64),
     /// The speech ended and is being transcribed locally.
     Transcribing(u64),
-    /// One utterance's transcript, or why it failed.
-    Utterance(u64, Result<String, Error>),
+    /// The transcript, `None` when the utterance held no speech, or why transcription failed.
+    Transcribed(u64, Result<Option<String>, Error>),
     /// Listening ended by itself: setup, device or worker failure. Never sent for a stop.
     Stopped(Error),
 }
@@ -224,12 +230,7 @@ fn capture(
                     };
                     notify(match audio.try_send((epoch, utterance)) {
                         Ok(()) => Event::Transcribing(epoch),
-                        Err(_) => Event::Utterance(
-                            epoch,
-                            Err(Error::Invalid(
-                                "Transcription is behind; this utterance was dropped".into(),
-                            )),
-                        ),
+                        Err(_) => Event::Dropped(epoch),
                     });
                 }
             }
@@ -251,11 +252,14 @@ fn transcribe(
         if control.check().is_err() {
             break;
         }
-        let event = match result {
-            Ok(text) if !non_speech(&text) => Event::Utterance(epoch, Ok(text)),
-            Ok(_) | Err(Error::Invalid(_)) => Event::Ignored(epoch),
-            Err(error) => Event::Utterance(epoch, Err(error)),
-        };
+        let event = Event::Transcribed(
+            epoch,
+            match result {
+                Ok(text) if !non_speech(&text) => Ok(Some(text)),
+                Ok(_) | Err(Error::Invalid(_)) => Ok(None),
+                Err(error) => Err(error),
+            },
+        );
         if results.send(event).is_err() {
             break;
         }
@@ -687,13 +691,87 @@ mod tests {
         let (results, events) = mpsc::channel();
         transcribe(&replies, &Control::default(), &utterances, &results);
         let events: Vec<_> = events.try_iter().collect();
-        assert!(matches!(&events[0], Event::Utterance(1, Ok(text)) if text == "run the tests"));
-        assert!(matches!(events[1], Event::Ignored(2)));
-        assert!(matches!(events[2], Event::Ignored(3)));
+        assert!(
+            matches!(&events[0], Event::Transcribed(1, Ok(Some(text))) if text == "run the tests")
+        );
+        assert!(matches!(events[1], Event::Transcribed(2, Ok(None))));
+        assert!(matches!(events[2], Event::Transcribed(3, Ok(None))));
         assert!(matches!(
             events[3],
-            Event::Utterance(4, Err(Error::Timeout))
+            Event::Transcribed(4, Err(Error::Timeout))
         ));
+    }
+
+    /// Scores a frame as speech when it is loud.
+    struct Level;
+
+    impl Vad for Level {
+        fn score(&mut self, frame: &[i16]) -> f32 {
+            if frame.iter().any(|&s| s > 1000) {
+                0.9
+            } else {
+                0.0
+            }
+        }
+
+        fn reset(&mut self) {}
+    }
+
+    /// Plays recorded audio a second at a time, then fails as a lost device.
+    struct Script(Vec<i16>);
+
+    struct Playing(std::vec::IntoIter<i16>);
+
+    impl Source for Script {
+        fn open(&self, _: Duration) -> Result<Box<dyn Input>, Error> {
+            Ok(Box::new(Playing(self.0.clone().into_iter())))
+        }
+    }
+
+    impl Input for Playing {
+        fn sample_rate(&self) -> u32 {
+            RATE
+        }
+
+        fn read(&mut self, into: &mut Vec<i16>) -> Result<(), Error> {
+            let before = into.len();
+            into.extend(self.0.by_ref().take(RATE as usize));
+            if into.len() == before {
+                return Err(Error::Audio("fixture ended".into()));
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn speech_is_dropped_not_queued_while_transcription_is_behind() {
+        let mut audio = vec![10_000; RATE as usize];
+        audio.extend(vec![0; 2 * RATE as usize]);
+        let (full, _utterances) = mpsc::sync_channel(0);
+        let (_results, transcripts) = mpsc::channel();
+        let events = std::cell::RefCell::new(Vec::new());
+        let options = Options {
+            pause: Duration::from_millis(400),
+            max_utterance: Duration::from_secs(5),
+        };
+        let ended = capture(
+            &Script(audio),
+            Utterances::new(Level, options),
+            &Control::default(),
+            &AtomicU64::new(1),
+            &full,
+            &transcripts,
+            &|event| events.borrow_mut().push(event),
+        );
+        assert!(matches!(ended, Err(Error::Audio(_))));
+        let events = events.into_inner();
+        assert!(
+            matches!(
+                events.as_slice(),
+                [Event::Listening, Event::Heard(1), Event::Dropped(1)]
+            ),
+            "{events:?}"
+        );
     }
 
     #[test]

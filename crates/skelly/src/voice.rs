@@ -143,7 +143,7 @@ pub(crate) fn spawn_shell(
 }
 
 impl App {
-    fn send_voice_action(
+    pub(crate) fn send_voice_action(
         &self,
         target: &skelly_voice::bridge::Target,
         action: Action,
@@ -185,7 +185,8 @@ impl App {
         {
             self.cancel_dictation("Spoken turn cancelled");
         }
-        if self.conversation.take().is_some() {
+        // While listening, replies follow the viewed Pi and re-arm on their own.
+        if self.conversation.take().is_some() && !self.listen.is_running() {
             self.show_toast("Voice conversation ended; Pi continues", ToastKind::Info);
         }
         self.cancel_playback_job();
@@ -250,7 +251,7 @@ impl App {
             self.cancel_dictation("Capture cancelled");
         } else if self.playback.is_some() {
             self.stop_playback();
-        } else if self.conversation.is_some() {
+        } else if self.conversation.is_some() && !self.listen.is_running() {
             self.end_conversation();
         } else {
             return false;
@@ -274,6 +275,7 @@ impl App {
     pub(crate) fn drain_speech(&mut self) {
         if let Some(result) = self.playback.as_ref().and_then(|p| p.job.poll()) {
             let cancelled = self.playback.take().is_some_and(|p| p.cancelling);
+            self.listen.played();
             if !cancelled {
                 if let Err(error) = result {
                     self.show_toast(error.to_string(), ToastKind::Error);
@@ -304,7 +306,8 @@ impl App {
             self.cancel_playback_job();
             return;
         }
-        if self.playback.is_none() {
+        // A reply waits while the user's own speech for this Pi is still in flight.
+        if self.playback.is_none() && !self.listen.in_flight() {
             let text = self
                 .conversation
                 .as_mut()
@@ -353,7 +356,7 @@ impl App {
         dictation || turn
     }
 
-    fn voice_snapshot(&self) -> std::io::Result<Snapshot> {
+    pub(crate) fn voice_snapshot(&self) -> std::io::Result<Snapshot> {
         self.voice_snapshot_for(self.active_tab().tree.focused())
     }
 
@@ -416,6 +419,8 @@ impl App {
             } else {
                 Activity::Speaking
             }
+        } else if let Some(hearing) = self.listen_hearing().filter(|_| focused) {
+            Activity::Listening(hearing)
         } else if self
             .conversation
             .as_ref()
@@ -535,6 +540,8 @@ impl App {
             Action::StopPlayback => self.stop_playback(),
             Action::Conversation => self.toggle_conversation(),
             Action::Mute => self.toggle_voice_mute(),
+            Action::Listen => self.start_listening(),
+            Action::StopListening => self.stop_listening(),
             Action::CopyTranscript => self.copy_voice_transcript(),
             Action::Settings => {
                 self.open_settings();
@@ -581,12 +588,16 @@ impl App {
     }
 
     pub(crate) fn toggle_spoken_turn(&mut self) {
-        let delivery = match self.config.voice.busy_delivery {
+        self.toggle_capture(Some(self.turn_delivery()));
+    }
+
+    /// The configured busy-Pi policy for spoken turns.
+    pub(crate) fn turn_delivery(&self) -> Delivery {
+        match self.config.voice.busy_delivery {
             skelly_config::VoiceDelivery::Idle => Delivery::Idle,
             skelly_config::VoiceDelivery::Steer => Delivery::Steer,
             skelly_config::VoiceDelivery::FollowUp => Delivery::FollowUp,
-        };
-        self.toggle_capture(Some(delivery));
+        }
     }
 
     fn toggle_capture(&mut self, delivery: Option<Delivery>) {
@@ -690,7 +701,9 @@ impl App {
 
     pub(crate) fn drain_dictation(&mut self) {
         use skelly_voice::dictation::Event;
+        self.drain_listening();
         self.drain_speech();
+        self.sync_listening();
         let Some(dictation) = &self.dictation else {
             return;
         };

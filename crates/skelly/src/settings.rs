@@ -738,6 +738,29 @@ static CATEGORIES: &[Category] = &[
                     set: |c, v| c.voice.max_recording_seconds = u16::try_from(v).unwrap_or(60),
                 },
             },
+            Control {
+                label: "Hands-free listening",
+                section: "Listening",
+                key: "voice.listen",
+                kind: Kind::Toggle {
+                    get: |c| c.voice.listen,
+                    set: |c, v| c.voice.listen = v,
+                },
+            },
+            Control {
+                label: "Pause that ends speech",
+                section: "Listening",
+                key: "voice.listen_pause_ms",
+                kind: Kind::Range {
+                    min: 500,
+                    max: 5000,
+                    step: 100,
+                    divisor: 1,
+                    suffix: " ms",
+                    get: |c| i32::from(c.voice.listen_pause_ms),
+                    set: |c, v| c.voice.listen_pause_ms = u16::try_from(v).unwrap_or(1500),
+                },
+            },
         ],
     },
     Category {

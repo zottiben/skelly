@@ -25,6 +25,7 @@ mod emptystate;
 mod fade;
 mod gitdock;
 mod glide;
+mod listen;
 mod mcp;
 #[cfg(target_os = "macos")]
 mod menu;
@@ -782,6 +783,7 @@ struct App {
     dictation: Option<voice::Dictation>,
     conversation: Option<skelly_voice::conversation::Conversation>,
     playback: Option<voice::Speaking>,
+    listen: listen::Listen,
     voice_transcript: Option<String>,
     /// When the current toast disappears (only meaningful while `toast` is `Some`).
     toast_expires: Instant,
@@ -941,6 +943,7 @@ impl App {
             dictation: None,
             conversation: None,
             playback: None,
+            listen: listen::Listen::default(),
             voice_transcript: None,
             toast_expires: Instant::now(),
             hover_tip: None,
@@ -2880,8 +2883,15 @@ impl App {
                 } else {
                     self.clear_voice_bridges();
                 }
+                self.sync_listening();
                 self.sync_layout();
             }
+            "voice.listen"
+            | "voice.listen_pause_ms"
+            | "voice.whisper_program"
+            | "voice.model_path"
+            | "voice.language"
+            | "voice.max_recording_seconds" => self.restart_listening(),
             _ => {}
         }
         self.persist_config();
@@ -4626,24 +4636,29 @@ impl App {
         let progress = self
             .voice_activity_label()
             .map(|label| Toast::new(label, ToastKind::Info));
-        let ready = self.conversation.as_ref().map(|_| {
-            Toast::new(
-                format!(
-                    "Voice {} · {} records/sends · Esc ends",
-                    if self.config.voice.spoken_replies {
-                        "on"
-                    } else {
-                        "muted"
-                    },
-                    if self.config.voice.turn_shortcut.is_empty() {
-                        "Talk / send"
-                    } else {
-                        &self.config.voice.turn_shortcut
-                    }
-                ),
-                ToastKind::Info,
-            )
-        });
+        // The pane footer shows hands-free listening; no persistent card covers the terminal.
+        let ready = self
+            .conversation
+            .as_ref()
+            .filter(|_| !self.listen.is_running())
+            .map(|_| {
+                Toast::new(
+                    format!(
+                        "Voice {} · {} records/sends · Esc ends",
+                        if self.config.voice.spoken_replies {
+                            "on"
+                        } else {
+                            "muted"
+                        },
+                        if self.config.voice.turn_shortcut.is_empty() {
+                            "Talk / send"
+                        } else {
+                            &self.config.voice.turn_shortcut
+                        }
+                    ),
+                    ToastKind::Info,
+                )
+            });
         let toast = progress
             .as_ref()
             .or(self.toast.as_ref())
@@ -5609,6 +5624,7 @@ impl App {
             Action::VoiceConversation => self.toggle_conversation(),
             Action::VoiceStopPlayback => self.stop_playback(),
             Action::VoiceMute => self.toggle_voice_mute(),
+            Action::VoiceListen => self.toggle_listening(),
             Action::VoiceAbort => self.abort_voice_agent(),
             Action::Quit => event_loop.exit(),
         }
@@ -7730,6 +7746,8 @@ impl ApplicationHandler<Wakeup> for App {
         // Publish the initial panes' pids and start the off-thread cwd poll (status line + titles).
         self.refresh_poll_pids();
         self.start_cwd_poll();
+        // Hands-free listening resumes at launch and makes this the listening window.
+        self.sync_listening();
         tracing::info!(
             panes = self.active_tab().panes.len(),
             "window, GPU, and shell ready"
@@ -7757,6 +7775,7 @@ impl ApplicationHandler<Wakeup> for App {
         if let Some(dictation) = self.dictation.take() {
             dictation.job.shutdown();
         }
+        self.listen.shutdown();
         if let Some(playback) = self.playback.take() {
             playback.job.shutdown();
         }
@@ -7777,10 +7796,11 @@ impl ApplicationHandler<Wakeup> for App {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
+            // Push-to-talk ends with focus; spoken replies and hands-free listening go on.
             WindowEvent::Focused(false) => {
                 self.cancel_dictation("Capture cancelled: window lost focus");
-                self.end_conversation();
             }
+            WindowEvent::Focused(true) => self.claim_listening(),
             WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),
             WindowEvent::KeyboardInput {
                 event: key_event, ..
@@ -7844,6 +7864,7 @@ impl ApplicationHandler<Wakeup> for App {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
+        self.tick_listening(now);
         // Dismiss an expired toast (design §12) and repaint without it.
         if self.toast.is_some() && now >= self.toast_expires {
             self.toast = None;
@@ -7876,6 +7897,9 @@ impl ApplicationHandler<Wakeup> for App {
             return;
         }
         let mut deadline: Option<Instant> = self.toast.is_some().then_some(self.toast_expires);
+        if let Some(at) = self.listen.deadline() {
+            deadline = Some(deadline.map_or(at, |d| d.min(at)));
+        }
         if let Some((_, since)) = &self.hover_tip {
             if !self.tooltip_visible {
                 let reveal = *since + HOVER_DELAY;

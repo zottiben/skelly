@@ -105,6 +105,7 @@ pub(crate) enum Action {
     VoiceConversation,
     VoiceStopPlayback,
     VoiceMute,
+    VoiceListen,
     VoiceAbort,
     /// Quit the application.
     Quit,
@@ -385,6 +386,13 @@ pub(crate) const COMMANDS: &[Command] = &[
         label: "Voice: mute/unmute spoken replies",
         hint: "",
         action: Action::VoiceMute,
+    },
+    Command {
+        category: "Voice",
+        icon: "v",
+        label: "Voice: start/stop hands-free listening",
+        hint: "",
+        action: Action::VoiceListen,
     },
     Command {
         category: "Voice",
