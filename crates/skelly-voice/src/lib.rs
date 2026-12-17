@@ -7,6 +7,7 @@ pub mod audio;
 pub mod bridge;
 pub mod conversation;
 pub mod dictation;
+pub mod listen;
 mod process;
 pub mod speech;
 pub mod whisper;

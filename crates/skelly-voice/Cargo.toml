@@ -16,6 +16,8 @@ workspace = true
 serde.workspace = true
 thiserror.workspace = true
 cpal = "0.18.2"
+# Hands-free listening: pure-Rust streaming voice activity detection (16 kHz frames).
+earshot = "2.0.0"
 hound = "3.5"
 rtrb = "0.4"
 nix = { version = "0.28", features = ["signal", "process"] }

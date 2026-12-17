@@ -1,7 +1,7 @@
 //! Offline whisper.cpp CLI adapter. Never invokes a shell or downloads a model.
 
 use std::fs::{self, File, OpenOptions, Permissions};
-use std::io::Read;
+use std::io::{BufWriter, Read};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -93,7 +93,7 @@ impl Transcriber for Whisper {
             .mode(0o600)
             .open(&input)?;
         let mut writer = hound::WavWriter::new(
-            wav,
+            BufWriter::new(wav),
             hound::WavSpec {
                 channels: 1,
                 sample_rate: audio.sample_rate,
