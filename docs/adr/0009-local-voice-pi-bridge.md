@@ -1,6 +1,11 @@
 # 0009. Local voice augments the existing interactive Pi session
 
-- Status: Accepted
+> **Amended in part by [ADR-0013](0013-hands-free-listening.md) (2026-12-17).** The bridge,
+> on-device speech and every delivery rule stand. What 0013 adds: opt-in hands-free
+> listening, which keeps the microphone open for the viewed pane's Pi, also in the
+> background; losing window focus now cancels only push-to-talk.
+
+- Status: Accepted (capture model amended by ADR-0013)
 - Date: 2026-10-01
 - Deciders: maintainer (local speech and existing-session scope); implementation agent (bridge contract)
 - Related: design/README.md voice decisions; ai-planner local-voice-mvp

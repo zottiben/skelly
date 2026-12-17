@@ -28,8 +28,9 @@ with the decision + date.
   and a separately installed Linux `espeak-ng` executable for speech output. No cloud
   fallback, API credentials, or automatic large model downloads. The bridge opt-in key is
   `[voice] enabled = false`; the dictation settings/controls and explicit model setup are
-  settled below, including turn-based playback controls. Real-device benchmarking remains
-  separate verification, not implied by fixture tests.
+  settled below, including turn-based playback controls and hands-free listening
+  (2026-12-17). Real-device benchmarking remains separate verification, not implied by
+  fixture tests.
   Track implementation in ai-planner
   `local-voice-mvp`, not this decision log._
 - [~] **Timeline AI-actions contract** - _v1 resolved 2026-07-12: the timeline is
@@ -81,6 +82,33 @@ Deferred stack/foundation choices (from init; keep TBD until crates are picked):
 
 Record settled decisions here, newest first: `YYYY-MM-DD - <decision> (was: <the
 open question>)`.
+
+- 2026-12-17 - **Hands-free listening.** User request: voice stays on until turned off,
+  works while Skelly is in the background, and speech goes only to the viewed pane, so
+  speaking becomes the normal way to talk to agents. New 1:1 `[voice]` keys in Settings →
+  Voice → Listening: `listen = false` (**Hands-free listening**) and `listen_pause_ms =
+  1500` (**Pause that ends speech**, 500–5000 ms). The palette's **Voice: start/stop
+  hands-free listening** and the footer write the same key. While on, one microphone stays
+  open. A local voice activity detector ends an utterance after the pause (capped at
+  `max_recording_seconds`), and each transcript is a spoken turn, with `busy_delivery`, to
+  the Pi in the active workspace's active tab's focused pane. No wake word. Hearing is
+  closed, and input discarded, while Settings is open, during push-to-talk, while a reply
+  plays and for 500 ms after, while Pi shows a modal, while Pi is busy under Refuse, and
+  without a connected foreground Pi. Speech that began for one Pi is never sent to another;
+  it is kept for **Voice: copy last transcript**. A reply waits while the user's speech is
+  still being heard or transcribed. Spoken replies follow the viewed Pi while listening,
+  and Esc stops a playing reply but otherwise reaches Pi as usual. The footer shows **Stop listening** (accent) and **Mute
+  replies** first, then Dictate and Voice, with the state: "Listening · speak to Pi",
+  "Listening · hearing you", "Listening · transcribing locally", "Listening paused ·
+  <reason>", or how a busy Pi takes speech. **Listen hands-free** joins the idle overflow.
+  Supersedes 2026-10-01's "no always-on listening" for this mode; push-to-talk is unchanged.
+  Losing window focus now cancels only push-to-talk capture: listening and an armed
+  conversation's spoken replies go on in the background (on macOS, App Nap is held off while
+  listening). One Skelly process listens at a time: the one started, focused or turned on
+  last, recorded as a PID file in the state directory. Another shows **Listen here**. A lost
+  microphone reopens up to three times; after that, or after a setup failure, the footer
+  offers **Retry listening**. No echo cancellation: other audio on the speakers can be heard
+  as speech. See ADR-0013.
 
 - 2026-11-23 - **Settings > Agents connects coding agents to `skelly mcp`.** User request:
   people should not have to remember each agent's MCP setup command. A page after Workspaces

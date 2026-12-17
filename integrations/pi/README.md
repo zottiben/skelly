@@ -152,8 +152,10 @@ footer—even with the normal status line hidden. No shortcuts to memorise:
 - **Voice** → **Stop & send** sends a spoken turn to Pi and arms local spoken replies.
 - **Cancel** discards capture/transcription; **Stop audio** interrupts playback;
   **End voice** ends local voice mode. None of these aborts Pi's work.
-- **···** offers replies-only mode, mute/unmute, copy last transcript and Voice settings.
+- **···** offers replies-only mode, [hands-free listening](#hands-free-listening),
+  mute/unmute, copy last transcript and Voice settings.
   Narrow splits show a **Voice…** button opening the same actions.
+- While listening hands-free, the footer starts with **Stop listening** and **Mute replies**.
 
 Hover a button for its explanation and configured shortcut. Buttons operate on their
 own pane, focusing it first. Capture is unavailable without a connected foreground Pi
@@ -229,7 +231,8 @@ After completing the dictation setup:
 4. Continue with **Talk / send** or the same record/send shortcut. During playback,
    **Stop audio** stops speech; **wait for cleanup** before recording again. The
    shortcut likewise stops playback first, then records on a second press. This is turn-based:
-   there is no always-on listening, simultaneous capture/playback, or echo cancellation.
+   there is no simultaneous capture/playback or echo cancellation. To talk without pressing
+   anything, see [Hands-free listening](#hands-free-listening).
 5. **Esc** cancels capture, otherwise stops playback, otherwise ends the armed
    conversation. The palette also has **stop playback**, **mute/unmute spoken
    replies**, and **start/end conversation**. These never abort Pi.
@@ -265,13 +268,59 @@ the full reply remains visible in Pi. Temporary speech text is private and
 removed on normal completion/failure/cancel (crashes can leave it); it is never
 passed as shell syntax or command-line text.
 
-Changing pane/session/foreground process, opening Settings, losing window focus,
-disabling Voice, or quitting ends local voice. **Already dispatched Pi work
-continues.** Starting editable dictation also ends the conversation. After an
+Changing pane/session/foreground process, opening Settings, disabling Voice, or
+quitting ends local voice. Losing window focus cancels a recording in progress, but
+spoken replies go on in the background. **Already dispatched Pi work continues.** Starting editable dictation also ends the conversation. After an
 uncertain dispatch, inspect Pi instead of retrying; the last transcript remains
 available through the explicit copy command.
 
 Implementation tracking: ai-planner `local-voice-mvp`.
+
+### Hands-free listening
+
+Talk to Pi without pressing anything, also while Skelly is in the background. Each pause
+ends a spoken turn to the Pi in the **viewed pane**: the focused pane of the active tab in
+the active workspace.
+
+1. Complete the dictation setup above, and run Pi with the extension in a new pane.
+2. Turn listening on with **···** → **Listen hands-free** in that pane's footer, with
+   **Voice: start/stop hands-free listening** in the palette, or in Settings → Voice →
+   Listening. It stays on, also after a restart, until you turn it off:
+
+   ```toml
+   [voice]
+   listen = true
+   listen_pause_ms = 1500        # the pause that ends speech, 500–5000
+   ```
+
+3. Speak, then pause. The footer shows **Listening · hearing you**, then **Listening ·
+   transcribing locally**, and Pi receives the turn. Replies are spoken as after
+   **Voice**. **Stop listening** turns listening off; Pi continues.
+
+There is no wake word. Anything said near the microphone while the footer says
+**Listening** becomes a Pi turn, with Pi's normal tool use and charges. Turn listening
+off before a call or a conversation in the room.
+
+Hearing is closed, and the input discarded, while:
+
+- Settings is open, or Dictate or Voice is recording;
+- a reply is playing, and for 500 ms after it;
+- Pi shows a modal approval;
+- Pi is busy and the busy delivery is **Refuse** (with **Steer** or **Follow up**, speech
+  is delivered that way);
+- the viewed pane has no connected foreground Pi.
+
+The footer says why listening is paused. Speech is bound to the Pi it began for: if the
+viewed pane changes before its transcript is ready, the text is sent nowhere, and
+**Voice: copy last transcript** recovers it. A reply waits until your speech has been
+sent. Esc stops a reply that is playing and otherwise reaches Pi as usual.
+
+One Skelly window listens at a time: the one started, focused or turned on most recently.
+Another window's footer shows **Listen here**. The microphone stays in use while Skelly
+is in the background, so the OS microphone indicator stays on; on macOS, App Nap is held
+off while listening. A lost microphone reopens up to three times; after that, the footer
+offers **Retry listening**. There is no echo cancellation: other audio on your speakers
+can be heard as speech, so headphones work best.
 
 ### Verification boundary
 
@@ -305,6 +354,11 @@ On **each** OS, using the packaged app rather than only `cargo run`:
   separate. Focus away, change/close panes, change Pi sessions, reload/reconnect,
   disable Voice across workspaces, and quit during capture/inference/playback.
   Verify no delayed dispatch, replay, shell input or surviving engine on normal Quit.
+- Turn on hands-free listening. Speak to the viewed Pi with Skelly focused and in the
+  background. Check that replies are not heard back; that Settings, Dictate/Voice, modals
+  and a busy Pi under Refuse pause hearing; that changing panes mid-utterance sends
+  nothing; that a second Skelly takes listening and focusing the first takes it back;
+  and that removing the input device reopens it or stops listening cleanly.
 - Check overlay/Esc behavior, both themes and that copy/paste still works.
 
 macOS bundles contain the microphone usage string and audio-input entitlement.
