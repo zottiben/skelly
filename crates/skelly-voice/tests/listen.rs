@@ -151,9 +151,12 @@ fn hold_mode_hears_only_while_held() {
         "nothing is heard before the press"
     );
     listener.hold(true);
+    listener.hold(true);
     assert!(matches!(event(&listener), Event::Heard(4)));
     listener.hold(false);
     assert!(matches!(event(&listener), Event::Ignored(4)));
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(listener.poll().is_none(), "a repeated press is one press");
     listener.shutdown();
     assert_eq!(invoked.load(Ordering::Acquire), 0);
 }
