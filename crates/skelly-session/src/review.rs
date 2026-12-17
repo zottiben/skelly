@@ -200,7 +200,7 @@ impl Thread {
 
 /// Which review a viewed mark is on. A file's change reads differently against `HEAD` and
 /// against where the branch began, so each keeps its own marks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Scope {
     /// The changes not committed yet, against `HEAD`.
     #[default]

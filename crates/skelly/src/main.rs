@@ -19,6 +19,7 @@ mod cli;
 mod confirm;
 mod contextmenu;
 mod deadpane;
+mod dockread;
 mod dockslide;
 mod drawer;
 mod emptystate;
@@ -71,6 +72,7 @@ use agents::Agents;
 use basepicker::{BasePicker, Pick};
 use confirm::{CloseTarget, Confirm};
 use contextmenu::{ContextMenu, MenuAction, MenuContext};
+use dockread::DockReader;
 use gitdock::{Compose, GitDock, Grab, Spot};
 use palette::Palette;
 use settings::Settings;
@@ -158,8 +160,8 @@ const DEFAULT_FONT_SIZE: u16 = 14;
 
 /// A user event that wakes the UI loop: a shell produced output (needs a repaint), the git
 /// poll thread posted a fresh working-tree status (drained, repaints only if it changed), the
-/// rewind worker finished a request worth telling the user about, or the system-wide
-/// hold-to-talk key went down or up.
+/// rewind worker finished a request worth telling the user about, the dock reader read the git
+/// dock's repository, or the system-wide hold-to-talk key went down or up.
 #[derive(Debug, Clone, Copy)]
 enum Wakeup {
     Shell,
@@ -167,6 +169,7 @@ enum Wakeup {
     CwdPoll,
     Voice,
     Rewind,
+    DockRead,
     Agents,
     HoldKey { id: u32, pressed: bool },
 }
@@ -654,9 +657,15 @@ struct App {
     /// Per-repo session event logs, keyed by repo root. Every open tab's repo gets one (the git
     /// poll records edits into all of them); the dock + rewind scope to [`active_root`](Self::active_root).
     timelines: HashMap<std::path::PathBuf, RepoTimeline>,
-    /// Each pane cwd the git poll has read, mapped to its repo root (`None` outside a repo), so a
-    /// tab finds its branch in [`timelines`](Self::timelines) without running `git` in a repaint.
+    /// Each pane cwd whose repository is known, mapped to its repo root (`None` outside a repo)
+    /// and kept current by the git poll, so a tab finds its branch in
+    /// [`timelines`](Self::timelines) without running `git` in a repaint.
     repo_roots: HashMap<std::path::PathBuf, Option<std::path::PathBuf>>,
+    /// The repository root of each directory the cwd poll has reported (`None` outside a repo),
+    /// found by that thread before it reports the directory, so a tab whose cwd the git poll has
+    /// not read yet still finds its repository without running `git` here.
+    /// [`repo_roots`](Self::repo_roots), which the git poll keeps current, comes first.
+    polled_roots: Arc<Mutex<HashMap<std::path::PathBuf, Option<std::path::PathBuf>>>>,
     /// The active tab's focused-pane repo root (`Repo::discover(active_cwd).root()`), or `None`
     /// outside a repo. The dock renders `timelines[active_root]`; rewind + status project from it.
     active_root: Option<std::path::PathBuf>,
@@ -687,6 +696,11 @@ struct App {
     rewinder: snapshots::Rewinder,
     /// What the rewind worker made of each request, drained on [`Wakeup::Rewind`].
     rewind_outcomes: Receiver<snapshots::Outcome>,
+    /// The worker that reads the git dock's repository when the dock moves to it, so a tab
+    /// switch never waits on `git` (see [`dockread`]).
+    dock_reader: DockReader,
+    /// What the dock reader read, drained on [`Wakeup::DockRead`].
+    dock_reads: Receiver<dockread::Done>,
     /// Each coding agent's MCP state for Settings > Agents and the settings gear's dot.
     agents: Agents,
     /// The worker that runs the agents' CLIs (see [`agents::probe`]).
@@ -866,6 +880,21 @@ impl App {
                 let _ = wake.send_event(Wakeup::Rewind);
             }
         });
+        let (reads, dock_reads) = std::sync::mpsc::channel();
+        let wake = proxy.clone();
+        let dock_reader = DockReader::spawn(
+            |root, scope| {
+                let repo = Repo::at(root.to_path_buf());
+                repo.status()
+                    .and_then(|status| review::read(&repo, status, scope))
+                    .map_err(|err| err.to_string())
+            },
+            move |done| {
+                if reads.send(done).is_ok() {
+                    let _ = wake.send_event(Wakeup::DockRead);
+                }
+            },
+        );
         let (agents, agent_prober, agent_reports) =
             agents::wiring::start(&config.shell.program, &proxy);
         Self {
@@ -890,6 +919,7 @@ impl App {
             timeline: TimelineDock::new(),
             timelines: HashMap::new(),
             repo_roots: HashMap::new(),
+            polled_roots: Arc::new(Mutex::new(HashMap::new())),
             active_root: None,
             empty_timeline: Timeline::new(),
             confirm: None,
@@ -901,6 +931,8 @@ impl App {
             find: None,
             rewinder,
             rewind_outcomes,
+            dock_reader,
+            dock_reads,
             agents,
             agent_prober,
             agent_reports,
@@ -1895,6 +1927,7 @@ impl App {
     fn start_cwd_poll(&mut self) {
         let pids_slot = Arc::clone(&self.poll_pids);
         let cwds_slot = Arc::clone(&self.pending_cwds);
+        let roots_slot = Arc::clone(&self.polled_roots);
         let proxy = self.proxy.clone();
         std::thread::spawn(move || loop {
             std::thread::sleep(CWD_POLL_INTERVAL);
@@ -1906,6 +1939,18 @@ impl App {
                 .into_iter()
                 .filter_map(|pid| process_cwd(pid).map(|dir| (pid, dir)))
                 .collect();
+            // Find a new directory's repository before the UI can see the directory.
+            for dir in results.values() {
+                let known = roots_slot.lock().map_or(true, |g| g.contains_key(dir));
+                if known {
+                    continue;
+                }
+                if let Ok(found) = Repo::discover(dir) {
+                    if let Ok(mut guard) = roots_slot.lock() {
+                        guard.insert(dir.clone(), found.map(|repo| repo.root().to_path_buf()));
+                    }
+                }
+            }
             if let Ok(mut guard) = cwds_slot.lock() {
                 *guard = results;
             }
@@ -1997,9 +2042,8 @@ impl App {
     fn rescope_active_root(&mut self) {
         let root = self
             .active_cwd
-            .as_deref()
-            .and_then(|c| Repo::discover(c).ok().flatten())
-            .map(|r| r.root().to_path_buf());
+            .clone()
+            .and_then(|cwd| self.repo_root_of(&cwd).ok().flatten());
         if root == self.active_root {
             return;
         }
@@ -2877,7 +2921,7 @@ impl App {
             "git.diff_against" => {
                 self.share_review_target();
                 if self.git_dock.open {
-                    self.reload_git_dock();
+                    self.read_git_dock();
                 }
             }
             "voice.enabled" => {
@@ -3150,6 +3194,9 @@ impl App {
                 changed = true;
             }
         }
+        // The active directory's repository can change under it (`git init`, a removed
+        // worktree); follow the poll's reading of it.
+        self.rescope_active_root();
         // The active repo's dirty/branch may have moved; keep the status line coherent (F3).
         self.sync_active_status();
         if let Some(reading) = dock_reading {
@@ -3167,7 +3214,10 @@ impl App {
     ///
     /// The poll thread did the reading, so the UI thread only compares and swaps it in.
     fn refresh_git_dock_live(&mut self, reading: gitdock::Reading) -> bool {
-        if !self.git_dock.open || self.git_repo.is_none() || self.git_dock.matches(&reading) {
+        // A cycle that began before the dock moved read the review it was on.
+        let current = self.git_repo.as_ref().map(Repo::root) == Some(reading.root.as_path())
+            && reading.base.scope == self.review_scope();
+        if !self.git_dock.open || !current || self.git_dock.matches(&reading) {
             return false;
         }
         self.git_dock.load(reading);
@@ -3529,18 +3579,18 @@ impl App {
     /// follows the selected tab / its cwd. Scopes to the cached [`active_cwd`](Self::active_cwd)
     /// (the last *successfully* polled cwd, so a transient read failure never re-points the dock at
     /// the launch dir), seeding it from a fresh read only before the first poll lands. Caches the
-    /// repo, then reads its changes and review into the dock.
+    /// repo, then moves the dock to it and has its changes and review read off the UI thread.
     fn refresh_git(&mut self) {
         let start = self
             .active_cwd
             .clone()
             .unwrap_or_else(|| self.active_pane_cwd());
-        match Repo::discover(&start) {
-            Ok(Some(repo)) => {
+        match self.repo_root_of(&start) {
+            Ok(Some(root)) => {
                 // The status-line dirty/branch are projected from the git-poll thread's per-repo
                 // cache (`sync_active_status`), not written here - the dock owns only the dock.
-                self.set_git_repo(Some(repo));
-                self.reload_git_dock();
+                self.set_git_repo(Some(Repo::at(root)));
+                self.read_git_dock();
             }
             Ok(None) => {
                 self.git_dock.set_no_repo();
@@ -3550,6 +3600,73 @@ impl App {
                 self.git_dock.set_error(err.to_string());
                 self.set_git_repo(None);
             }
+        }
+    }
+
+    /// The root of the repository `cwd` is in, `None` outside one, found without running `git`
+    /// for any cwd a poll has reported: the git poll's last reading of `cwd`, else what the cwd
+    /// poll found when it first reported it. Only a cwd read outside the polls (opening a git
+    /// feature reads the pane's cwd afresh) is discovered here. The git poll corrects a root
+    /// that moves under a directory (`git init`, a removed worktree).
+    fn repo_root_of(
+        &mut self,
+        cwd: &std::path::Path,
+    ) -> Result<Option<std::path::PathBuf>, skelly_session::GitError> {
+        if let Some(root) = self.repo_roots.get(cwd) {
+            return Ok(root.clone());
+        }
+        let polled = self
+            .polled_roots
+            .lock()
+            .ok()
+            .and_then(|g| g.get(cwd).cloned());
+        let root = match polled {
+            Some(root) => root,
+            None => Repo::discover(cwd)?.map(|repo| repo.root().to_path_buf()),
+        };
+        self.repo_roots.insert(cwd.to_path_buf(), root.clone());
+        Ok(root)
+    }
+
+    /// Move the dock to its repository's review and have the dock reader read it. Until the
+    /// reading lands the dock shows what it last read of that review, or that it is reading it.
+    fn read_git_dock(&mut self) {
+        let Some(root) = self.git_repo.as_ref().map(|repo| repo.root().to_path_buf()) else {
+            return;
+        };
+        let scope = self.review_scope();
+        self.git_dock.move_to(root.clone(), scope);
+        self.dock_reader.request(dockread::Request {
+            root,
+            scope,
+            generation: self.git_generation.load(Ordering::Relaxed),
+        });
+    }
+
+    /// Show what the dock reader read, if the dock still wants it: its repository, in the review
+    /// the config asks for, with no change made by the UI since (after one, the UI read it
+    /// again itself).
+    fn drain_dock_reads(&mut self) {
+        while let Ok(done) = self.dock_reads.try_recv() {
+            let request = done.request;
+            tracing::debug!(
+                root = %request.root.display(),
+                millis = done.took.as_millis(),
+                "git dock read"
+            );
+            let wanted = self.git_dock.open
+                && self.git_repo.as_ref().map(Repo::root) == Some(request.root.as_path())
+                && request.scope == self.review_scope()
+                && request.generation == self.git_generation.load(Ordering::Relaxed);
+            if !wanted {
+                continue;
+            }
+            match done.reading {
+                Ok(reading) if self.git_dock.matches(&reading) => continue,
+                Ok(reading) => self.git_dock.load(reading),
+                Err(err) => self.git_dock.set_error(err),
+            }
+            self.request_redraw();
         }
     }
 
@@ -3757,7 +3874,11 @@ impl App {
     fn init_repo(&mut self) {
         let start = self.active_pane_cwd();
         match Repo::init(&start) {
-            Ok(_) => self.refresh_git(),
+            Ok(repo) => {
+                self.repo_roots
+                    .insert(start, Some(repo.root().to_path_buf()));
+                self.refresh_git();
+            }
             Err(err) => self.git_dock.set_error(err.to_string()),
         }
         self.request_redraw();
@@ -7776,6 +7897,7 @@ impl ApplicationHandler<Wakeup> for App {
             // Fresh per-pane cwds from the poll thread; apply them (status line, titles, git dock).
             Wakeup::CwdPoll => self.drain_cwd_poll(),
             Wakeup::Rewind => self.drain_rewind(),
+            Wakeup::DockRead => self.drain_dock_reads(),
             Wakeup::Agents => self.drain_agents(),
             Wakeup::HoldKey { id, pressed } => self.hold_key_event(id, pressed),
         }

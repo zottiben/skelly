@@ -83,6 +83,18 @@ Deferred stack/foundation choices (from init; keep TBD until crates are picked):
 Record settled decisions here, newest first: `YYYY-MM-DD - <decision> (was: <the
 open question>)`.
 
+- 2026-12-17 - **The git dock never makes a tab switch wait.** User report: with the dock open,
+  switching tabs took 1-1.5 s in a large repository, because the dock read the new repository
+  on the window loop (principle 04: tab switches animate under 200ms, never block input). The
+  dock still follows the active tab (§10.4), but a dock reader thread reads the repository; a
+  newer move supersedes a read still waiting. Until the reading lands, the dock shows what it
+  last read of that repository and review, kept from when it moved off, or, when it has none,
+  a centered `fg.muted` "Reading changes…" like the other empty states, with no cursor, so
+  no key acts on rows nobody can see. The `b` review switch reads the same way. Staging,
+  committing and the other dock actions still read the result before the next key, so a key
+  never acts on a stale row. The repository a tab is in comes from the polls (the cwd poll finds
+  a new directory's repository before it reports the directory), so a switch runs no `git`
+  (was: the guide has no loading state for the dock).
 - 2026-12-17 - **Hold to talk while listening.** User request: background noise or other
   people's speech must not interrupt a session. New 1:1 `[voice]` key in Settings → Voice →
   Listening: `listen_hold = ""` (**Hold-to-talk key (optional)**), empty by default; a chord

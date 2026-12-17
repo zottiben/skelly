@@ -1,5 +1,5 @@
 use std::ops::RangeInclusive;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use skelly_session::review::ReviewStore;
 use skelly_session::FileDiff;
@@ -941,6 +941,72 @@ fn a_clean_tree_with_only_resolved_comments_reads_clean() {
     let mut dock = GitDock::new();
     dock.load(reading(Vec::new(), review, vec![Location::Whole]));
     assert!(texts(&built(&mut dock)).contains(&"Working tree clean"));
+}
+
+#[test]
+fn moving_to_an_unread_repository_shows_it_is_being_read_with_no_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut dock = sample_dock(dir.path());
+    dock.set_cursor(Spot::File("src/pane/tree.rs".into()));
+    dock.move_to(PathBuf::from("/elsewhere"), Scope::Branch);
+    assert!(!dock.no_repo());
+    assert_eq!(dock.cursor(), None, "no key acts on rows nobody can see");
+    assert_eq!(dock.cursor_file(), None);
+    assert_eq!(dock.scope(), Scope::Branch);
+    assert_eq!(texts(&built(&mut dock)), ["Reading changes\u{2026}"]);
+    let arrived = Reading {
+        root: PathBuf::from("/elsewhere"),
+        base: Base {
+            scope: Scope::Branch,
+            ..Base::default()
+        },
+        ..reading(sample_changes(), sample_review(dir.path()), Vec::new())
+    };
+    assert!(
+        !dock.matches(&arrived),
+        "a first read is never already shown"
+    );
+    dock.load(arrived.clone());
+    assert!(dock.matches(&arrived));
+    assert!(!texts(&built(&mut dock)).contains(&"Reading changes\u{2026}"));
+}
+
+#[test]
+fn moving_back_shows_the_last_reading_of_that_review_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut dock = sample_dock(dir.path());
+    let here = dock.data.clone();
+    dock.move_to(PathBuf::from("/elsewhere"), Scope::Uncommitted);
+    dock.move_to(ROOT.into(), Scope::Branch);
+    assert_eq!(
+        texts(&built(&mut dock)),
+        ["Reading changes\u{2026}"],
+        "the other review of the same repository was never read"
+    );
+    dock.move_to(ROOT.into(), Scope::Uncommitted);
+    assert!(dock.matches(&here));
+    assert!(texts(&built(&mut dock)).contains(&"src/pane/tree.rs"));
+}
+
+#[test]
+fn moving_to_the_review_already_shown_keeps_the_place_and_any_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut dock = sample_dock(dir.path());
+    let here = dock.data.clone();
+    dock.set_cursor(Spot::File("src/pane/tree.rs".into()));
+    dock.move_to(ROOT.into(), Scope::Uncommitted);
+    assert!(dock.matches(&here));
+    assert_eq!(dock.cursor(), Some(&Spot::File("src/pane/tree.rs".into())));
+    dock.set_error("git failed".into());
+    dock.move_to(ROOT.into(), Scope::Uncommitted);
+    assert!(texts(&built(&mut dock)).contains(&"git error"));
+    dock.move_to(PathBuf::from("/elsewhere"), Scope::Uncommitted);
+    dock.move_to(ROOT.into(), Scope::Uncommitted);
+    assert_eq!(
+        texts(&built(&mut dock)),
+        ["Reading changes\u{2026}"],
+        "a review that ended in an error is read again, not kept"
+    );
 }
 
 #[test]

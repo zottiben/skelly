@@ -108,6 +108,13 @@ impl Repo {
         }))
     }
 
+    /// The repository whose working-tree root is `root`, as [`Self::discover`] found it before.
+    /// Runs no git, so a caller that already knows the root does not wait for it.
+    #[must_use]
+    pub fn at(root: PathBuf) -> Self {
+        Self { root }
+    }
+
     /// Initialize a new git repository at `path` and return the discovered [`Repo`] - the
     /// design's "Init repo" empty-state action (§12 "Not a git repo"). Runs `git init` in
     /// `path`, then rediscovers so the returned root is the canonical working-tree root.

@@ -297,13 +297,26 @@ enum Reveal {
     Composer,
 }
 
+/// What the dock has to show for the current context.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Content {
+    /// No repository was found here: the empty state, with an Init button.
+    NoRepo,
+    /// The repository's review is being read for the first time, with nothing to show yet.
+    Reading,
+    /// The last refresh failed with this git error, surfaced in place of the review.
+    Failed(String),
+    /// The review in [`GitDock::data`].
+    Review,
+}
+
 /// The git diff dock's state: the open flag, the loaded [`Reading`], the review scroll's
 /// cursor / folds / scroll, the composer, and the commit box.
 pub(crate) struct GitDock {
     /// Whether the dock is showing (captures navigation keys while open and focused).
     pub(crate) open: bool,
-    /// Whether a repository was found for the current context (else the empty state).
-    repo_present: bool,
+    /// What it shows: the review, or an empty, first-read or error state.
+    content: Content,
     /// The repository as last read.
     data: Reading,
     /// Files folded or unfolded by hand, over the default (folded when viewed).
@@ -341,8 +354,9 @@ pub(crate) struct GitDock {
     /// The short SHA of the just-made commit, shown with an Undo hint until the next
     /// action clears it.
     last_commit: Option<String>,
-    /// A git error to surface instead of the review, if the last refresh failed.
-    error: Option<String>,
+    /// What the dock last read of each review it moved off, by root and review, shown again at
+    /// once when it comes back while a fresh reading is read.
+    kept: HashMap<(PathBuf, Scope), Reading>,
 }
 
 impl GitDock {
@@ -350,7 +364,7 @@ impl GitDock {
     pub(crate) fn new() -> Self {
         Self {
             open: false,
-            repo_present: false,
+            content: Content::NoRepo,
             data: Reading::default(),
             folds: HashMap::new(),
             cursor: None,
@@ -368,7 +382,7 @@ impl GitDock {
             targets: Vec::new(),
             message: String::new(),
             last_commit: None,
-            error: None,
+            kept: HashMap::new(),
         }
     }
 
@@ -487,21 +501,53 @@ impl GitDock {
     /// Whether the current context is not inside a git repository (the empty state, where
     /// `Enter` runs `Init repo`). True only after a refresh found no repo.
     pub(crate) fn no_repo(&self) -> bool {
-        !self.repo_present
+        self.content == Content::NoRepo
     }
 
     /// Record that the current context is not inside a git repository (the empty state).
     pub(crate) fn set_no_repo(&mut self) {
         self.reset_view();
-        self.repo_present = false;
+        self.content = Content::NoRepo;
         self.data = Reading::default();
-        self.error = None;
+    }
+
+    /// Move to `root`'s `scope` review without waiting for it to be read: show what the dock
+    /// last read of it, or that it is being read, until a fresh reading or an error arrives.
+    /// The reading it moves off is kept for when it comes back. Nothing changes when the dock
+    /// already shows that review.
+    pub(crate) fn move_to(&mut self, root: PathBuf, scope: Scope) {
+        if !self.no_repo() && self.data.root == root && self.data.base.scope == scope {
+            return;
+        }
+        if self.content == Content::Review {
+            let left = std::mem::take(&mut self.data);
+            self.kept.insert((left.root.clone(), left.base.scope), left);
+        }
+        match self.kept.remove(&(root.clone(), scope)) {
+            Some(reading) => self.load(reading),
+            None => self.set_loading(root, scope),
+        }
+    }
+
+    /// Show that `root`'s `scope` review is being read, with no place in it: the keys act on
+    /// nothing until there are rows to see.
+    fn set_loading(&mut self, root: PathBuf, scope: Scope) {
+        self.reset_view();
+        self.content = Content::Reading;
+        self.data = Reading {
+            root,
+            base: Base {
+                scope,
+                ..Base::default()
+            },
+            ..Reading::default()
+        };
     }
 
     /// Whether `reading` is what the dock is already showing - the guard that keeps a live
     /// refresh (design §10.4) free when nothing moved.
     pub(crate) fn matches(&self, reading: &Reading) -> bool {
-        self.repo_present && self.error.is_none() && self.data == *reading
+        self.content == Content::Review && self.data == *reading
     }
 
     /// Load a fresh reading of the repository, keeping the reader's place: the cursor and
@@ -510,8 +556,7 @@ impl GitDock {
         if reading.root != self.data.root {
             self.reset_view();
         }
-        self.repo_present = true;
-        self.error = None;
+        self.content = Content::Review;
         self.data = reading;
         self.reanchor = true;
         // A pick whose lines are no longer one run of a hunk has nothing left to comment on.
@@ -526,8 +571,7 @@ impl GitDock {
 
     /// Surface a git error in place of the review.
     pub(crate) fn set_error(&mut self, message: String) {
-        self.repo_present = true;
-        self.error = Some(message);
+        self.content = Content::Failed(message);
     }
 
     /// The review the dock shows: the uncommitted change, or the whole branch.
@@ -1389,8 +1433,8 @@ impl GitDock {
     }
 
     /// The empty / error states, each a centered message: no repo (with an Init button), a
-    /// git error, or nothing to review (with the status bar and the scope row, so the other
-    /// review is a click away). `true` when it painted one.
+    /// git error, a first read in progress, or nothing to review (with the status bar and the
+    /// scope row, so the other review is a click away). `true` when it painted one.
     fn empty_paint(
         &self,
         ctx: &GCtx,
@@ -1400,7 +1444,7 @@ impl GitDock {
     ) -> bool {
         let (panel, scale, theme) = (ctx.panel, ctx.scale, ctx.theme);
         let mid = panel.y + panel.h * 0.5;
-        if !self.repo_present {
+        if self.no_repo() {
             push_centered(
                 &mut out.labels,
                 measure,
@@ -1439,7 +1483,7 @@ impl GitDock {
             out.targets.push((rect, Target::Init));
             return true;
         }
-        if let Some(error) = &self.error {
+        if let Content::Failed(error) = &self.content {
             push_centered(
                 &mut out.labels,
                 measure,
@@ -1464,6 +1508,18 @@ impl GitDock {
                 theme.fg_muted,
                 panel,
                 mid + 14.0 * scale,
+            );
+            return true;
+        }
+        if self.content == Content::Reading {
+            push_centered(
+                &mut out.labels,
+                measure,
+                "Reading changes\u{2026}",
+                FontRole::Body,
+                theme.fg_muted,
+                panel,
+                mid,
             );
             return true;
         }

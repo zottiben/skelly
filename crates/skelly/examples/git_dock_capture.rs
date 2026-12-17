@@ -7,7 +7,8 @@
 //! `Repo::changes`, the threads from a `ReviewStore`, and where each thread is from
 //! `review::locate`. The second arg picks the theme (`ossein-light`), the third the state:
 //! `threads` (the default), `composer`, `scrolled` (a short window scrolled into a file, its
-//! header pinned), `norepo` (the "Not a git repo" empty state), or - with the agent's change
+//! header pinned), `norepo` (the "Not a git repo" empty state), `reading` (a repository the
+//! dock moved to and has not read yet), or - with the agent's change
 //! committed on a branch - `branch` (the branch review) or `committed` (the uncommitted one).
 //! With the branch stacked on a parent branch: `stacked` (the review against the parent chosen
 //! for it), `missing` (a chosen parent that is gone), `picker` (the base drop-down open over the
@@ -190,6 +191,8 @@ fn dock_in(dir: &Path, state: &str) -> GitDock {
     dock.open();
     if state == "norepo" {
         dock.set_no_repo();
+    } else if state == "reading" {
+        dock.move_to(dir.to_path_buf(), Scope::Uncommitted);
     } else {
         let (committed, scope) = match state {
             "branch" | "stacked" | "missing" | "picker" | "picker-filter" => (true, Scope::Branch),
